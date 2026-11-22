@@ -168,7 +168,9 @@ class PlaylistList(Gtk.Box):
         self.sort_combo.set_tooltip_text("Sort playlists")
         self.sort_combo.get_cells()[0].set_property("ellipsize", Pango.EllipsizeMode.END)
         self.sort_combo.connect("changed", self.on_sort_changed)
-        self.add(self.sort_combo)
+        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, margin=5)
+        controls.add(self.sort_combo)
+        self.pack_start(controls, False, False, 0)
         self.playlist_sort = "name_asc"
 
         self.error_container = Gtk.Box()

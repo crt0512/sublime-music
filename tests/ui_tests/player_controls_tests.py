@@ -1,3 +1,4 @@
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -104,3 +105,44 @@ def test_queue_right_click_on_empty_space_does_not_open_menu(controls, popover):
 
     assert not controls.on_play_queue_button_press(tree, _event().button)
     popover.assert_not_called()
+
+
+def _scroll_event(direction=None, delta_y=None):
+    event = Gdk.Event.new(Gdk.EventType.SCROLL)
+    if delta_y is None:
+        event.scroll.direction = direction
+    else:
+        event.scroll.direction = Gdk.ScrollDirection.SMOOTH
+        event.scroll.delta_x, event.scroll.delta_y = 0, delta_y
+    return event
+
+
+@pytest.mark.parametrize(
+    "event_kwargs, expected_seconds",
+    [
+        ({"direction": Gdk.ScrollDirection.UP}, 105),
+        ({"direction": Gdk.ScrollDirection.DOWN}, 95),
+        ({"delta_y": -1}, 105),
+        ({"delta_y": 1}, 95),
+    ],
+)
+def test_scrolling_over_scrubber_seeks_a_few_seconds(controls, event_kwargs, expected_seconds):
+    duration = timedelta(seconds=200)
+    controls.update_scrubber(timedelta(seconds=100), duration, None)
+    scrubs = []
+    controls.connect("song-scrub", lambda _, value: scrubs.append(value))
+
+    assert controls.song_scrubber.emit("scroll-event", _scroll_event(**event_kwargs))
+
+    assert len(scrubs) == 1
+    assert scrubs[0] / 100 * duration.total_seconds() == pytest.approx(expected_seconds)
+
+
+def test_scrolling_over_scrubber_stops_at_the_ends(controls):
+    controls.update_scrubber(timedelta(seconds=2), timedelta(seconds=200), None)
+    scrubs = []
+    controls.connect("song-scrub", lambda _, value: scrubs.append(value))
+
+    controls.song_scrubber.emit("scroll-event", _scroll_event(Gdk.ScrollDirection.DOWN))
+
+    assert scrubs == [0]

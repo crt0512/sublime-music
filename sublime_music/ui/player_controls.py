@@ -32,6 +32,8 @@ def format_and_bit_rate(song: Song) -> str:
 
 
 SCALE_THUMB_CLICK_TOLERANCE_PX = 12
+# How far one mouse wheel click over the seek bar moves the song.
+SCRUBBER_SCROLL_SECONDS = 5
 
 
 class _SongScrubber(Gtk.Scale):
@@ -69,6 +71,7 @@ class PlayerControls(Gtk.ActionBar):
     editing_play_queue_song_list: bool = False
     reordering_play_queue_song_list: bool = False
     current_song = None
+    _scrubber_duration: Optional[timedelta] = None
     current_device = None
     current_playing_index: Optional[int] = None
     current_play_queue: Tuple[str, ...] = ()
@@ -449,6 +452,7 @@ class PlayerControls(Gtk.ActionBar):
         duration: Optional[timedelta],
         song_stream_cache_progress: Optional[timedelta],
     ):
+        self._scrubber_duration = duration
         if current is None or duration is None:
             self.song_duration_label.set_text("-:--")
             self.song_progress_label.set_text("-:--")
@@ -511,6 +515,33 @@ class PlayerControls(Gtk.ActionBar):
         scale.set_value(value)
         if signal_name:
             self.emit(signal_name, value)
+        return True
+
+    def _on_scrubber_scroll(self, scale: Gtk.Scale, event: Gdk.EventScroll) -> bool:
+        # GTK scrolls a scale by its page increment, which is half the song here. Seek by
+        # a fixed number of seconds per wheel click instead, whatever the song's length.
+        duration = self._scrubber_duration
+        if duration is None or duration.total_seconds() <= 0:
+            return True
+
+        # Same directions as GTK: up and right go forward, down and left go back.
+        has_deltas, dx, dy = event.get_scroll_deltas()
+        if has_deltas:
+            clicks = dx if dx != 0 else -dy
+        elif event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.RIGHT):
+            clicks = 1.0
+        elif event.direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.LEFT):
+            clicks = -1.0
+        else:
+            return True
+        if clicks == 0:
+            return True
+
+        step = SCRUBBER_SCROLL_SECONDS / duration.total_seconds() * 100
+        adjustment = scale.get_adjustment()
+        value = scale.get_value() + clicks * step
+        value = min(max(value, adjustment.get_lower()), adjustment.get_upper())
+        self.emit("song-scrub", value)
         return True
 
     def on_play_queue_click(self, _: Any):
@@ -805,6 +836,7 @@ class PlayerControls(Gtk.ActionBar):
             self._on_scale_button_press,
             "song-scrub",
         )
+        self.song_scrubber.connect("scroll-event", self._on_scrubber_scroll)
         self.song_scrubber.connect("change-value", lambda s, t, v: self.emit("song-scrub", v))
         scrubber_box.pack_start(self.song_scrubber, True, True, 0)
 
