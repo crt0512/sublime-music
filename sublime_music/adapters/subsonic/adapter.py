@@ -324,31 +324,40 @@ class SubsonicAdapter(Adapter):
         )
         self._ping_process.start()
 
+    # Once the waits between two pings have doubled up to this (seconds), the server is
+    # pinged this often until it answers.
+    _PING_RETRY_INTERVAL = 30
+
     def _check_ping_thread(self, n: int):
+        """
+        Pings the server until it answers: ``n`` times with waits which double, then
+        every ``_PING_RETRY_INTERVAL`` seconds, so that a server which comes back after
+        a while is noticed (nothing else would ask it while only the cache is used).
+        """
         # The forked child inherits the app's GLib SIGTERM handler, which only wakes a main
         # loop this process doesn't run, so terminate() would never stop it and the app
         # would hang at exit joining it.
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         exit_when_parent_dies()
         i = 0
-        while (
-            i < n
-            and not self._offline_mode
-            # typing doesn't support multiprocessing.Value very well
-            and not self._server_available.value  # type: ignore
-        ):
+        while not self._offline_mode:
             try:
-                self._set_ping_status(timeout=2 * (i + 1))
+                # Forced: the request which failed (and started this) counts as a ping
+                # just now, and the retries must not be skipped for that.
+                self._set_ping_status(timeout=2 * (min(i, n) + 1), force=True)
             except Exception:
                 pass
-            sleep(2**i)
+            # typing doesn't support multiprocessing.Value very well
+            if self._server_available.value:  # type: ignore
+                break
+            sleep(min(2**i, self._PING_RETRY_INTERVAL) if i < n else self._PING_RETRY_INTERVAL)
             i += 1
 
-    def _set_ping_status(self, timeout: int = 2):
+    def _set_ping_status(self, timeout: int = 2, force: bool = False):
         logging.info(f"SET PING STATUS timeout={timeout}")
         now = datetime.now().timestamp()
         # typing doesn't support multiprocessing.Value very well
-        if now - self._last_ping_timestamp.value < 15:  # type: ignore
+        if not force and now - self._last_ping_timestamp.value < 15:  # type: ignore
             return
 
         # Try to ping the server.
@@ -359,7 +368,16 @@ class SubsonicAdapter(Adapter):
         )
 
     def on_offline_mode_change(self, offline_mode: bool):
+        was_offline = self._offline_mode
         self._offline_mode = offline_mode
+        if offline_mode:
+            # Nothing is asked of the server: don't ping it either.
+            if self._ping_process:
+                self._ping_process.terminate()
+                self._ping_process = None
+        elif was_offline:
+            # Find out how the server is doing now.
+            self._exponential_backoff(5)
 
     @property
     def ping_status(self) -> bool:
@@ -735,6 +753,77 @@ class SubsonicAdapter(Adapter):
 
     def scrobble_song(self, song: API.Song):
         self._get(self._make_url("scrobble"), id=song.id)
+
+    # Lyrics
+    # ==================================================================================
+    can_get_song_lyrics = True
+    _open_subsonic_extensions: Optional[Set[str]] = None
+
+    def _has_open_subsonic_extension(self, name: str) -> bool:
+        """Whether the server says it has the OpenSubsonic extension (asked once)."""
+        if self._open_subsonic_extensions is None:
+            try:
+                response = self._get_response_dict(self._make_url("getOpenSubsonicExtensions"))
+                self._open_subsonic_extensions = {
+                    extension.get("name", "")
+                    for extension in response.get("openSubsonicExtensions") or []
+                }
+            except Exception:
+                # Not an OpenSubsonic server.
+                self._open_subsonic_extensions = set()
+        return name in self._open_subsonic_extensions
+
+    def get_song_lyrics(self, song: API.Song) -> Optional[API.Lyrics]:
+        # OpenSubsonic servers have the lyrics of the very song, line by line and often
+        # with the time of each line.
+        if self._has_open_subsonic_extension("songLyrics"):
+            try:
+                response = self._get_response_dict(self._make_url("getLyricsBySongId"), id=song.id)
+                if lyrics := self._structured_lyrics(response):
+                    return lyrics
+            except ServerError:
+                # E.g. the server doesn't know the ID (any more): the lookup by artist
+                # and title below may still find something.
+                pass
+
+        # Everywhere else, lyrics are looked up by artist and title, as plain text.
+        if not song.title:
+            return None
+        try:
+            response = self._get_response_dict(
+                self._make_url("getLyrics"),
+                artist=song.artist.name if song.artist else None,
+                title=song.title,
+            )
+        except ServerError:
+            # How some servers (gonic) say that they know no such song.
+            return None
+        text = ((response.get("lyrics") or {}).get("value") or "").strip()
+        if not text:
+            return None
+        return API.Lyrics([API.LyricsLine(line.strip()) for line in text.splitlines()])
+
+    @staticmethod
+    def _structured_lyrics(response: Dict[str, Any]) -> Optional[API.Lyrics]:
+        candidates = (response.get("lyricsList") or {}).get("structuredLyrics") or []
+        candidates = [c for c in candidates if c.get("line")]
+        if not candidates:
+            return None
+        # A song can have lyrics in several versions: prefer one with times.
+        chosen = next((c for c in candidates if c.get("synced")), candidates[0])
+        synced = bool(chosen.get("synced")) and all(
+            line.get("start") is not None for line in chosen["line"]
+        )
+        # A positive offset means that the lyrics appear that much sooner.
+        offset = chosen.get("offset") or 0
+        lines = [
+            API.LyricsLine(
+                (line.get("value") or "").strip(),
+                timedelta(milliseconds=max(0, line["start"] - offset)) if synced else None,
+            )
+            for line in chosen["line"]
+        ]
+        return API.Lyrics(lines, synced)
 
     def get_artists(self) -> Sequence[API.Artist]:
         if artist_index := self._get_json(self._make_url("getArtists")).artists:

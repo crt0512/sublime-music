@@ -22,6 +22,7 @@ The Albums tab of Sublime Music with the Play Queue opened.
 - Offline Mode where Sublime Music will not make any network requests.
 - Browse songs by the sever reported filesystem structure, or view them organized by ID3 tags in the Albums, Artists, and Playlists views.
 - Intuitive play queue.
+- A Now Playing view with the song's lyrics (synced, where the server has them), the play queue and visualizers.
 - Create/delete/edit playlists.
 - Download songs for offline listening.
 - The Songs tab: the whole library in one sortable, filterable table.

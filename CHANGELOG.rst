@@ -1,3 +1,93 @@
+v0.15.0
+========
+
+**Features**
+
+* A Now Playing view: click the cover in the player controls to see the playing song
+  with a big cover, next to its lyrics or the play queue (the buttons at the top right
+  switch between the two). The view slides up over the tabs; the arrow at its top
+  left, another click on the cover, or any of the tabs sends it back down. Hovering
+  the cover shows which way it will go.
+* Lyrics, in the Now Playing view. OpenSubsonic servers (gonic, Navidrome...) are
+  asked for the lyrics of the song itself, other servers look them up by artist and
+  title. Lyrics which come with times follow the song: the line being sung is
+  bold and zooms to a bigger size, is scrolled to smoothly (and on time: the lyrics
+  keep going between the ten times a second the player says where the song is), and
+  clicking a line plays
+  from there (the line under the pointer lights up to show it; beside its text
+  nothing lights up and a click does nothing). After scrolling the
+  lyrics by hand they stay put for a few seconds.
+  Lyrics without times scroll along with the progress of the song.
+* The cover and the text of the Now Playing view grow with the window.
+* A visualizer in the Now Playing view, under the song: the button next to
+  Lyrics / Queue switches it on and off, and the drop down beside it picks bars,
+  mirrored bars, blocks or a wave. It works for playback on this computer (not for
+  Chromecast or UPnP devices), only measures the music while it is on screen, and
+  leaves what is heard as it is, sample for sample.
+* Resource-heavy visualizers, which have to be enabled in the settings as they take
+  noticeably more processor time:
+
+  * three kinds drawn along the bottom edge of the Now Playing view, as wide as the
+    window and from more frequency bands (Edge Spectrum, Edge Wave, Edge Mirror);
+  * six scenes drawn behind the whole view: Cover Ring (the bands as rays around the
+    cover), Ripples (rings spreading from the cover with the bass), Aurora (soft
+    lights drifting through the view), Bubbles, Warp Speed (stars flying out of the
+    cover as fast as the music is loud) and Confetti (a handful with every hit of
+    the bass);
+  * the cover moving with the music: pulsing with how loud its bass (or all of it)
+    is and shaking when it gets intense, or bouncing to the beats it finds. A button
+    at the top of the view switches it on and off, and the settings say how far it
+    bounces and how readily it shakes.
+* The settings window has pages (General, Playback, Library, Now Playing) of grouped
+  settings which say what they do, instead of one long list. The Now Playing page
+  is new: the size of the lyrics, whether the line being sung grows, whether lyrics
+  without times scroll along, which details of the song are shown under its title
+  (artist, album, year, file format, bit rate), and the visualizers: how sensitive
+  they are, whether the Cover Ring turns (it turns back to where it started when
+  not), whether it is left open under the cover, where the title of the song is,
+  whether its two sides mirror each other, how many bands it shows, whether it is drawn as rays, a wave or dots, how far the cover moves down for the
+  top of the ring to fit, and whether the scenes use other colours than the theme's.
+  The size of the cover and of the text about the song can be set too, and a button
+  at the bottom of the page sets all of it back to the defaults.
+* The play queue in the Now Playing view is the same list as the queue popover's:
+  double click plays a song, right click opens its menu, and songs can be dragged to
+  reorder them.
+* The play queue in the Now Playing view scrolls to the song which starts playing.
+* A third page next to Lyrics / Queue in the Now Playing view, Song, shows the song
+  alone: the cover and its details slide to the middle of the view. On the Lyrics
+  page, a song without lyrics slides to the middle too, and back when the next one
+  has them (which can be switched off in the settings).
+* The scenes are drawn behind the row of buttons at the top of the Now Playing view
+  too, so the Cover Ring is no longer cut off under it.
+* The playing song is highlighted in the play queue the way a selected song is,
+  instead of having a play icon stamped on its cover. A click on the only selected
+  song of the queue unselects it again.
+* "About Sublime Music" in the music provider menu shows the version and where the
+  project lives.
+
+**Bug Fixes**
+
+* The connection indicator no longer gets stuck on "Error Connecting to Server".
+  After a request failed, the server was only pinged once more (the other retries
+  were skipped as "pinged a moment ago") and then never again, and an answer did not
+  reach the indicator until something else updated the window. The server is now
+  pinged until it answers (every 30 seconds after the first few tries), the indicator
+  looks for changes every two seconds, and leaving offline mode asks the server right
+  away.
+
+* Scrolling the play queue no longer lags: every cover in it was read from disk and
+  scaled again each time its row was drawn, many times a second while scrolling.
+  The scaled covers are kept now.
+
+* "Go to album" and "Go to artist" (in the menu of the playing song or of a song in
+  the play queue) close the Now Playing view, which used to stay over the album or
+  artist it went to.
+
+* The visualizers can no longer hold on to old levels: levels measured ahead of the
+  position in a song which is then left (or sought back in) were in the way of the
+  new ones until their time came, and levels which are not followed by new ones
+  within a moment now count as silence.
+
 v0.14.5
 ========
 

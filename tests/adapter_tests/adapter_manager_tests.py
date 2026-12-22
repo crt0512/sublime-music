@@ -735,3 +735,35 @@ def test_reload_artist_library_asks_for_all_albums_instead_of_every_artist(
         artist = AdapterManager.get_artist(artist_id).result()
         assert sorted(a.id for a in artist.albums or []) == album_ids
         assert artist.album_count == len(album_ids)
+
+
+def test_song_lyrics_are_asked_for_once_and_not_at_all_offline(
+    adapter_manager: AdapterManager, monkeypatch: pytest.MonkeyPatch
+):
+    assert AdapterManager._instance
+    server = AdapterManager._instance.ground_truth_adapter
+    requests: List[str] = []
+
+    def get_song_lyrics(song: Any) -> Any:
+        requests.append(song.id)
+        return None if song.id == "none" else f"lyrics of {song.id}"
+
+    monkeypatch.setattr(server, "get_song_lyrics", get_song_lyrics)
+    song, other, none = (SimpleNamespace(id=id_) for id_ in ("tr-1", "tr-2", "none"))
+
+    assert AdapterManager.can_get_song_lyrics()
+    assert AdapterManager.get_song_lyrics(song).result() == "lyrics of tr-1"
+    assert AdapterManager.get_song_lyrics(song).result() == "lyrics of tr-1"
+    # Also that a song has none is remembered.
+    assert AdapterManager.get_song_lyrics(none).result() is None
+    assert AdapterManager.get_song_lyrics(none).result() is None
+    assert requests == ["tr-1", "none"]
+
+    AdapterManager.on_offline_mode_change(True)
+    try:
+        assert AdapterManager.get_song_lyrics(song).result() == "lyrics of tr-1"
+        with pytest.raises(CacheMissError):
+            AdapterManager.get_song_lyrics(other).result()
+        assert requests == ["tr-1", "none"]
+    finally:
+        AdapterManager.on_offline_mode_change(False)

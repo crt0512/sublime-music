@@ -1015,7 +1015,16 @@ class SublimeMusicApp(Gtk.Application):
             song_ids, directory, before_download=refresh, on_song_download_complete=refresh
         ).add_done_callback(lambda f: GLib.idle_add(on_done, f))
 
+    def _leave_now_playing(self):
+        """
+        Going somewhere in the library (an album, an artist, a playlist) from the Now
+        Playing view closes that view, as it would otherwise cover where one went.
+        """
+        if self.window:
+            self.window.show_now_playing(False)
+
     def on_go_to_album(self, action: Any, album_id: GLib.Variant):
+        self._leave_now_playing()
         self.app_config.state.current_album_search_query = go_to_album_query(
             self.app_config.state.current_album_search_query,
             self.app_config.go_to_album_fallback_sort,
@@ -1031,16 +1040,19 @@ class SublimeMusicApp(Gtk.Application):
             self.window.present()
 
     def on_go_to_artist(self, action: Any, artist_id: GLib.Variant):
+        self._leave_now_playing()
         self.app_config.state.current_tab = "artists"
         self.app_config.state.selected_artist_id = artist_id.get_string()
         self.update_window()
 
     def browse_to(self, action: Any, item_id: GLib.Variant):
+        self._leave_now_playing()
         self.app_config.state.current_tab = "browse"
         self.app_config.state.selected_browse_element_id = item_id.get_string()
         self.update_window()
 
     def on_go_to_playlist(self, action: Any, playlist_id: GLib.Variant):
+        self._leave_now_playing()
         self.app_config.state.current_tab = "playlists"
         self.app_config.state.selected_playlist_id = playlist_id.get_string()
         self.update_window()

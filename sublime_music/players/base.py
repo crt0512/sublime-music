@@ -2,7 +2,7 @@ import abc
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
-from typing import Callable, Dict, Optional, Set, Tuple, Type, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Type, Union
 
 from ..adapters.api_objects import Song
 
@@ -194,6 +194,26 @@ class Player(abc.ABC):
         """
         :param muted: set the player's "muted" property to the given value.
         """
+
+    # Visualizer: how loud the frequency bands (low to high) of what is heard are.
+    supports_visualizer = False
+
+    def set_visualizer_enabled(self, enabled: bool, detailed: bool = False):
+        """
+        Starts or stops measuring the levels for :meth:`get_visualizer_levels`. Players
+        which have no visualizer ignore it.
+
+        :param detailed: measure more bands, which takes more processor time.
+        """
+        return None
+
+    def get_visualizer_levels(self) -> Optional[List[float]]:
+        """
+        :returns: the level (0 to 1) of each frequency band of what is being heard right
+            now, from the lowest to the highest band. ``None`` while nothing is heard
+            (paused, nothing loaded) or the levels are not measured.
+        """
+        return None
 
     @abc.abstractmethod
     def play_media(self, uri: str, progress: timedelta, song: Song):

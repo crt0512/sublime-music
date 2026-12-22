@@ -1,19 +1,46 @@
 import logging
+import platform
 from concurrent.futures import CancelledError
 from copy import deepcopy
 from functools import partial
+import dataclasses
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import bleach
-from gi.repository import Gdk, GLib, GObject, Gtk, Pango
+from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Gtk, Pango
+
+from .. import __version__
 
 from ..adapters import AdapterManager, DownloadProgress, Result, api_objects as API
 from ..config import AppConfiguration, ProviderConfiguration
 from ..players import PlayerManager
 from ..players.chromecast import ChromecastPlayer
 from ..players.upnp import UPnPPlayer
-from ..ui import albums, artists, browse, player_controls, playlists, songs, util
+from ..ui import (
+    albums,
+    artists,
+    browse,
+    now_playing,
+    player_controls,
+    playlists,
+    songs,
+    util,
+)
 from ..ui.common import DigitsEntry, IconButton, IconMenuButton, SpinnerImage
+from ..ui.settings import SettingsGroup, SettingsPage
+from ..ui.scenes import DEFAULT_RING_STYLE, RING_STYLES
+from ..ui.visualizer import (
+    COVER_EFFECTS,
+    DEFAULT_COVER_EFFECT,
+    DEFAULT_VISUALIZER_TYPE,
+    visualizer_types,
+)
+from ..util import resolve_path
+
+# How long the Now Playing view takes to slide up or down.
+NOW_PLAYING_SLIDE_MS = 550
+
+ABOUT_WEBSITE = "https://github.com/crt0512/sublime-music"
 
 
 class _SearchEntry(Gtk.SearchEntry):
@@ -42,6 +69,28 @@ class _SearchEntry(Gtk.SearchEntry):
         self.queue_resize()
 
 
+# A slider in the settings is taken at its value once it was left alone for this long.
+SETTINGS_SCALE_DELAY_MS = 200
+
+
+def now_playing_defaults() -> Dict[str, Any]:
+    """
+    The settings of the Now Playing view (the ones on its page of the settings window)
+    and what they are when nothing was changed.
+
+    >>> defaults = now_playing_defaults()
+    >>> defaults["visualizer_type"], defaults["now_playing_cover_size"]
+    ('bars', 100)
+    >>> sorted({name.split("_")[0] for name in defaults})
+    ['now', 'visualizer']
+    """
+    return {
+        field.name: field.default
+        for field in dataclasses.fields(AppConfiguration)
+        if field.name.startswith(("now_playing_", "visualizer_"))
+    }
+
+
 class MainWindow(Gtk.ApplicationWindow):
     """Defines the main window for Sublime Music."""
 
@@ -62,6 +111,9 @@ class MainWindow(Gtk.ApplicationWindow):
     }
 
     _updating_settings: bool = False
+    _visualizer_type_combo_heavy: bool = False
+    visualizer_heavy_switch: Gtk.Switch
+    visualizer_cover_effect_combo: Gtk.ComboBoxText
     _pending_downloads: Set[str] = set()
     _failed_downloads: Set[str] = set()
     _current_download_boxes: Dict[str, Gtk.Box] = {}
@@ -97,9 +149,36 @@ class MainWindow(Gtk.ApplicationWindow):
         self.set_titlebar(self.titlebar)
 
         flowbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        notification_container = Gtk.Overlay()
 
-        notification_container.add(self.stack)
+        # Player Controls
+        self.player_controls = player_controls.PlayerControls()
+        self.player_controls.connect("song-clicked", lambda _, *a: self.emit("song-clicked", *a))
+        self.player_controls.connect("songs-removed", lambda _, *a: self.emit("songs-removed", *a))
+        self.player_controls.connect(
+            "refresh-window",
+            lambda _, *args: self.emit("refresh-window", *args),
+        )
+
+        # Now Playing: opened and left by clicking the cover in the player controls.
+        now_playing_queue = self.player_controls.create_play_queue_view()
+        self.now_playing_panel = now_playing.NowPlayingPanel(now_playing_queue)
+        self.now_playing_panel.on_queue_shown = lambda: GLib.timeout_add(
+            player_controls.QUEUE_OPEN_SCROLL_DELAY_MS,
+            self.player_controls.scroll_to_playing_song,
+            now_playing_queue,
+        )
+        self.now_playing_panel.connect("close", lambda _: self.show_now_playing(False))
+        self.now_playing_panel.connect("seek", self._on_now_playing_seek)
+        self.now_playing_panel.connect(
+            "settings-changed", lambda _, settings: self._emit_settings_change(settings)
+        )
+        self.player_controls.connect("now-playing-toggled", lambda _: self.toggle_now_playing())
+        self.player_controls.on_progress = self.now_playing_panel.update_progress
+
+        # The tabs' content: Now Playing slides up over it, and back down off it.
+        self.content = notification_container = now_playing.SlideUpOverlay(
+            self.stack, self.now_playing_panel, NOW_PLAYING_SLIDE_MS
+        )
 
         self.notification_revealer = Gtk.Revealer(
             valign=Gtk.Align.END,
@@ -127,19 +206,15 @@ class MainWindow(Gtk.ApplicationWindow):
         notification_container.add_overlay(self.notification_revealer)
         flowbox.pack_start(notification_container, True, True, 0)
 
-        # Player Controls
-        self.player_controls = player_controls.PlayerControls()
-        self.player_controls.connect("song-clicked", lambda _, *a: self.emit("song-clicked", *a))
-        self.player_controls.connect("songs-removed", lambda _, *a: self.emit("songs-removed", *a))
-        self.player_controls.connect(
-            "refresh-window",
-            lambda _, *args: self.emit("refresh-window", *args),
-        )
         flowbox.pack_start(self.player_controls, False, True, 0)
 
         self.add(flowbox)
 
         self.connect("button-release-event", self._on_button_release)
+        connection_status_check = GLib.timeout_add_seconds(
+            self.CONNECTION_STATUS_CHECK_SECONDS, self._check_connection_status
+        )
+        self.connect("destroy", lambda _: GLib.source_remove(connection_status_check))
         self.connect("size-allocate", self._on_size_allocate)
 
     def _on_size_allocate(self, _: Gtk.Widget, allocation: Gdk.Rectangle):
@@ -153,6 +228,75 @@ class MainWindow(Gtk.ApplicationWindow):
             + max(original_width, self.SEARCH_ENTRY_WIDTH)
         )
         self.search_entry.set_compact(allocation.width < full_header_width)
+
+    # Now Playing
+    # =========================================================================
+    @property
+    def now_playing_shown(self) -> bool:
+        return self.content.panel_shown
+
+    def show_now_playing(self, show: bool):
+        if show == self.now_playing_shown:
+            return
+        self.content.show_panel(show)
+        self.player_controls.set_now_playing_shown(show)
+        if show:
+            self.now_playing_panel.emit_page_shown()
+
+    def toggle_now_playing(self):
+        self.show_now_playing(not self.now_playing_shown)
+
+    def _on_now_playing_seek(self, _: Any, seconds: float):
+        duration = self.player_controls._scrubber_duration
+        if duration and duration.total_seconds() > 0:
+            percent = min(100.0, seconds / duration.total_seconds() * 100)
+            self.player_controls.emit("song-scrub", percent)
+
+    # Connection status
+    # =========================================================================
+    # How often (seconds) the indicator looks whether the server came back or went away.
+    CONNECTION_STATUS_CHECK_SECONDS = 2
+    _app_config: Optional[AppConfiguration] = None
+    _connection_icon_basename = "list-add"
+    _shown_connection_status: Optional[str] = None
+
+    def _connection_status(self) -> Optional[str]:
+        """What the indicator has to say; ``None`` for a provider without a server."""
+        if not self._app_config or not AdapterManager.ground_truth_adapter_is_networked():
+            return None
+        if self._app_config.offline_mode:
+            return "Offline"
+        if AdapterManager.get_ping_status():
+            return "Connected"
+        return "Error Connecting to Server"
+
+    def _update_connection_status(self):
+        status = self._connection_status()
+        self._shown_connection_status = status
+        icon_basename = self._connection_icon_basename
+        if status is None:
+            self.server_connection_menu_button.set_icon(f"{icon_basename}-symbolic")
+            self.connected_status_box.hide()
+            return
+
+        icon_status = status.split()[0].lower()
+        self.server_connection_menu_button.set_icon(f"{icon_basename}-{icon_status}-symbolic")
+        self.connection_status_icon.set_from_icon_name(
+            f"server-{icon_status}-symbolic",
+            Gtk.IconSize.BUTTON,
+        )
+        self.connection_status_label.set_text(status)
+        self.connected_status_box.show_all()
+
+    def _check_connection_status(self) -> bool:
+        # Whether the server answers is found out in the background (by any request and
+        # by the pings after one failed), which tells nobody: look for it.
+        try:
+            if self._connection_status() != self._shown_connection_status:
+                self._update_connection_status()
+        except Exception:
+            logging.exception("Could not update the connection status")
+        return True
 
     current_notification_hash = None
     current_other_providers: Tuple[ProviderConfiguration, ...] = ()
@@ -196,27 +340,9 @@ class MainWindow(Gtk.ApplicationWindow):
             self.connected_to_label.set_markup("<i>No Music Source Selected</i>")
             icon_basename = "list-add"
 
-        if AdapterManager.ground_truth_adapter_is_networked():
-            status_label = ""
-            if app_config.offline_mode:
-                status_label = "Offline"
-            elif AdapterManager.get_ping_status():
-                status_label = "Connected"
-            else:
-                status_label = "Error Connecting to Server"
-
-            icon_status = status_label.split()[0].lower()
-
-            self.server_connection_menu_button.set_icon(f"{icon_basename}-{icon_status}-symbolic")
-            self.connection_status_icon.set_from_icon_name(
-                f"server-{icon_status}-symbolic",
-                Gtk.IconSize.BUTTON,
-            )
-            self.connection_status_label.set_text(status_label)
-            self.connected_status_box.show_all()
-        else:
-            self.server_connection_menu_button.set_icon(f"{icon_basename}-symbolic")
-            self.connected_status_box.hide()
+        self._app_config = app_config
+        self._connection_icon_basename = icon_basename
+        self._update_connection_status()
 
         self._updating_settings = True
 
@@ -267,6 +393,69 @@ class MainWindow(Gtk.ApplicationWindow):
         self.chromecast_enabled_switch.set_active(app_config.chromecast_enabled)
         self.upnp_enabled_switch.set_active(app_config.upnp_enabled)
 
+        # Now Playing settings
+        self.lyrics_size_combo.set_active_id(
+            app_config.now_playing_lyrics_size
+            if app_config.now_playing_lyrics_size in now_playing.LYRICS_SIZES
+            else now_playing.DEFAULT_LYRICS_SIZE
+        )
+        self.lyrics_zoom_switch.set_active(app_config.now_playing_lyrics_zoom)
+        self.lyrics_follow_switch.set_active(app_config.now_playing_lyrics_follow)
+        heavy = app_config.visualizer_heavy_enabled
+        if heavy != self._visualizer_type_combo_heavy:
+            # The resource heavy kinds are only there to choose while they are enabled.
+            self._visualizer_type_combo_heavy = heavy
+            self.visualizer_type_combo.remove_all()
+            for kind, kind_label in visualizer_types(heavy).items():
+                self.visualizer_type_combo.append(kind, kind_label)
+        self.visualizer_enabled_switch.set_active(app_config.visualizer_enabled)
+        self.visualizer_type_combo.set_active_id(
+            app_config.visualizer_type
+            if app_config.visualizer_type in visualizer_types(heavy)
+            else DEFAULT_VISUALIZER_TYPE
+        )
+        self.visualizer_type_combo.set_sensitive(app_config.visualizer_enabled)
+        self.visualizer_heavy_switch.set_active(heavy)
+        self.visualizer_sensitivity_scale.set_value(app_config.visualizer_sensitivity)
+        self.visualizer_ring_rotates_switch.set_active(app_config.visualizer_ring_rotates)
+        self.visualizer_ring_split_switch.set_active(app_config.visualizer_ring_split)
+        self.visualizer_ring_mirrored_switch.set_active(app_config.visualizer_ring_mirrored)
+        self.visualizer_ring_density_scale.set_value(app_config.visualizer_ring_density)
+        self.lyrics_center_without_switch.set_active(app_config.now_playing_center_without_lyrics)
+        self.visualizer_ring_style_combo.set_active_id(
+            app_config.visualizer_ring_style
+            if app_config.visualizer_ring_style in RING_STYLES
+            else DEFAULT_RING_STYLE
+        )
+        self.visualizer_ring_cover_shift_scale.set_value(app_config.visualizer_ring_cover_shift)
+        self.now_playing_cover_size_scale.set_value(app_config.now_playing_cover_size)
+        self.now_playing_text_size_scale.set_value(app_config.now_playing_text_size)
+        self.visualizer_colorful_switch.set_active(app_config.visualizer_colorful)
+        self.visualizer_cover_enabled_switch.set_active(app_config.visualizer_cover_enabled)
+        self.visualizer_cover_effect_combo.set_active_id(
+            app_config.visualizer_cover_effect
+            if app_config.visualizer_cover_effect in COVER_EFFECTS
+            else DEFAULT_COVER_EFFECT
+        )
+        self.visualizer_cover_bounciness_scale.set_value(app_config.visualizer_cover_bounciness)
+        self.visualizer_cover_shakiness_scale.set_value(app_config.visualizer_cover_shakiness)
+        for heavy_control in (
+            self.visualizer_ring_rotates_switch,
+            self.visualizer_ring_split_switch,
+            self.visualizer_ring_mirrored_switch,
+            self.visualizer_ring_density_scale,
+            self.visualizer_ring_style_combo,
+            self.visualizer_ring_cover_shift_scale,
+            self.visualizer_colorful_switch,
+            self.visualizer_cover_enabled_switch,
+            self.visualizer_cover_effect_combo,
+            self.visualizer_cover_bounciness_scale,
+            self.visualizer_cover_shakiness_scale,
+        ):
+            heavy_control.set_sensitive(heavy)
+        for detail, switch in self.song_detail_switches.items():
+            switch.set_active(getattr(app_config, f"now_playing_show_{detail}"))
+
         # Player settings
         player_options = player_manager.get_configuration_options()
         player_settings = (
@@ -304,17 +493,12 @@ class MainWindow(Gtk.ApplicationWindow):
                 continue
             if player_name == UPnPPlayer.name and not app_config.upnp_enabled:
                 continue
-            self.player_settings_box.add(Gtk.Separator())
-            self.player_settings_box.add(
-                self._create_label(f"{player_name} Settings", name="menu-settings-separator")
-            )
+            player_group = SettingsGroup(player_name)
+            self.player_settings_box.add(player_group)
 
             for option_name, descriptor in options.items():
-                setting_box = Gtk.Box()
-                setting_box.add(option_name_label := Gtk.Label(label=option_name))
-                option_name_label.get_style_context().add_class("menu-label")
-
                 option_value = app_config.player_config.get(player_name, {}).get(option_name)
+                control: Optional[Gtk.Widget] = None
 
                 if type(descriptor) is tuple:
                     option_store = Gtk.ListStore(str)
@@ -335,8 +519,7 @@ class MainWindow(Gtk.ApplicationWindow):
                             lambda c: c.get_active_id(),
                         ),
                     )
-
-                    setting_box.pack_end(combo, False, False, 0)
+                    control = combo
 
                 elif descriptor == bool:
                     switch = Gtk.Switch(active=option_value)
@@ -349,54 +532,16 @@ class MainWindow(Gtk.ApplicationWindow):
                             lambda s, _: s.get_active(),
                         ),
                     )
-                    setting_box.pack_end(switch, False, False, 0)
+                    control = switch
 
                 elif descriptor == int:
-                    int_editor_box = Gtk.Box()
-
-                    entry = DigitsEntry(width_chars=8, text=str(option_value), sensitive=False)
-                    int_editor_box.add(entry)
-
-                    buttons_box = Gtk.Box()
-
-                    edit_button = IconButton("document-edit-symbolic", relief=True)
-                    confirm_button = IconButton("object-select-symbolic", relief=True)
-                    cancel_button = IconButton("process-stop-symbolic", relief=True)
-
-                    def on_edit_button_click(*a):
-                        entry.set_sensitive(True)
-                        buttons_box.remove(edit_button)
-                        buttons_box.add(cancel_button)
-                        buttons_box.add(confirm_button)
-                        buttons_box.show_all()
-
-                    def on_cancel_button_click(*a):
-                        entry.set_text(str(option_value))
-                        entry.set_sensitive(False)
-                        buttons_box.remove(cancel_button)
-                        buttons_box.remove(confirm_button)
-                        buttons_box.add(edit_button)
-                        buttons_box.show_all()
-
-                    edit_button.connect("clicked", on_edit_button_click)
-                    confirm_button.connect(
-                        "clicked",
-                        partial(
-                            emit_player_settings_change,
-                            player_name,
-                            option_name,
-                            lambda _: int(entry.get_text()),
-                        ),
+                    control = self._create_player_int_setting(
+                        option_value,
+                        partial(emit_player_settings_change, player_name, option_name),
                     )
-                    cancel_button.connect("clicked", on_cancel_button_click)
-                    buttons_box.add(edit_button)
 
-                    int_editor_box.add(buttons_box)
-
-                    setting_box.pack_end(int_editor_box, False, False, 0)
-
-                setting_box.get_style_context().add_class("menu-button")
-                self.player_settings_box.add(setting_box)
+                if control is not None:
+                    player_group.add_row(option_name, control)
 
         self.player_settings_box.show_all()
 
@@ -419,6 +564,8 @@ class MainWindow(Gtk.ApplicationWindow):
             active_panel.update(app_config, force=force)
 
         self.player_controls.update(app_config, force=force)
+        self.now_playing_panel.set_visualizer_source(player_manager)
+        self.now_playing_panel.update(app_config, force=force)
 
     def update_song_download_progress(self, song_id: str, progress: DownloadProgress):
         if progress.type == DownloadProgress.Type.QUEUED:
@@ -589,6 +736,9 @@ class MainWindow(Gtk.ApplicationWindow):
         # Stack switcher
         switcher = Gtk.StackSwitcher(stack=stack)
         header.set_custom_title(switcher)
+        # Choosing a tab (also the one that is open) leaves the Now Playing view.
+        for tab_button in switcher.get_children():
+            tab_button.connect("button-release-event", self._on_tab_button_release)
 
         button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
 
@@ -694,44 +844,6 @@ class MainWindow(Gtk.ApplicationWindow):
         box.pack_end(provider_delete_button, False, False, 0)
 
         return box
-
-    def _create_spin_button_menu_item(
-        self, label: str, low: int, high: int, step: int, settings_name: str
-    ) -> Tuple[Gtk.Box, Gtk.Entry]:
-        def on_change(entry: Gtk.SpinButton) -> bool:
-            self._emit_settings_change({settings_name: int(entry.get_value())})
-            return False
-
-        box = Gtk.Box()
-        box.add(spin_button_label := Gtk.Label(label=label))
-        spin_button_label.get_style_context().add_class("menu-label")
-
-        entry = Gtk.SpinButton.new_with_range(low, high, step)
-        entry.connect("value-changed", on_change)
-        box.pack_end(entry, False, False, 0)
-        box.get_style_context().add_class("menu-button")
-        return box, entry
-
-    def _create_combo_menu_item(
-        self, label: str, options: Dict[str, str], settings_name: str
-    ) -> Tuple[Gtk.Box, Gtk.ComboBoxText]:
-        """A setting chosen from ``options`` (value -> label)."""
-
-        def on_change(combo: Gtk.ComboBoxText):
-            if (value := combo.get_active_id()) is not None:
-                self._emit_settings_change({settings_name: value})
-
-        box = Gtk.Box()
-        box.add(combo_label := Gtk.Label(label=label))
-        combo_label.get_style_context().add_class("menu-label")
-
-        combo = Gtk.ComboBoxText()
-        for value, option_label in options.items():
-            combo.append(value, option_label)
-        combo.connect("changed", on_change)
-        box.pack_end(combo, False, False, 0)
-        box.get_style_context().add_class("menu-button")
-        return box, combo
 
     def _create_downloads_popover(self) -> Gtk.PopoverMenu:
         menu = Gtk.PopoverMenu()
@@ -847,6 +959,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         vbox.add(self._create_model_button("Settings...", clicked_fn=self._show_settings))
+        vbox.add(self._create_model_button("About Sublime Music", clicked_fn=self._show_about))
         menu.add(vbox)
 
         # Create the "Switch Provider" sub-menu.
@@ -876,176 +989,471 @@ class MainWindow(Gtk.ApplicationWindow):
             destroy_with_parent=True,
             type_hint=Gdk.WindowTypeHint.DIALOG,
         )
-        window.set_default_size(520, 640)
+        window.set_default_size(820, 600)
         window.connect("delete-event", lambda *_: window.hide() or True)
         window.connect("key-press-event", self._on_settings_key_press)
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, name="settings-box")
+        # A page per subject, chosen in the sidebar.
+        pages = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.settings_pages = pages
+        sidebar = Gtk.StackSidebar(stack=pages, name="settings-sidebar")
+        layout = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        layout.pack_start(sidebar, False, False, 0)
+        layout.pack_start(pages, True, True, 0)
+        window.add(layout)
 
-        # Notifications
-        notifications_box, self.notification_switch = self._create_toggle_menu_button(
-            "Enable Song Notifications", "song_play_notification"
+        def add_page(name: str, title: str) -> SettingsPage:
+            page = SettingsPage()
+            pages.add_titled(page, name, title)
+            return page
+
+        # GENERAL
+        # ==============================================================================
+        general = add_page("general", "General")
+        desktop = general.add_group("Desktop")
+        self.notification_switch = self._settings_switch(
+            desktop,
+            "Song Notifications",
+            "song_play_notification",
+            "Show a notification when another song starts playing.",
         )
-        vbox.add(notifications_box)
-        mpris_box, self.mpris_raise_switch = self._create_toggle_menu_button(
-            "Allow MPRIS to Focus the Window", "mpris_allow_raise"
+        self.mpris_raise_switch = self._settings_switch(
+            desktop,
+            "Let Other Programs Bring Up the Window",
+            "mpris_allow_raise",
+            "The desktop's media controls (MPRIS) may focus Sublime Music.",
         )
-        vbox.add(mpris_box)
-        grab_media_keys_box, self.grab_media_keys_switch = self._create_toggle_menu_button(
-            "Always Take the Media Keys", "grab_media_keys"
-        )
-        grab_media_keys_box.set_tooltip_text(
+        self.grab_media_keys_switch = self._settings_switch(
+            desktop,
+            "Always Take the Media Keys",
+            "grab_media_keys",
             "Send the keyboard's media keys to Sublime Music even while another player "
             "is in use (GNOME, Cinnamon and MATE). When off, the desktop decides which "
-            "player gets them."
+            "player gets them.",
         )
-        vbox.add(grab_media_keys_box)
 
-        # PLAY QUEUE SETTINGS
+        # PLAYBACK
         # ==============================================================================
-        vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        vbox.add(self._create_label("Play Queue", name="menu-settings-separator"))
-        (
-            confirm_queue_replacement_box,
-            self.confirm_queue_replacement_switch,
-        ) = self._create_toggle_menu_button(
-            "Ask Before Replacing the Play Queue", "confirm_queue_replacement"
+        playback = add_page("playback", "Playback")
+        play_queue = playback.add_group("Play Queue")
+        self.confirm_queue_replacement_switch = self._settings_switch(
+            play_queue,
+            "Ask Before Replacing the Play Queue",
+            "confirm_queue_replacement",
+            "A double click on a song replaces the play queue.",
         )
-        vbox.add(confirm_queue_replacement_box)
-        (
-            queue_replacement_warning_size_box,
-            self.queue_replacement_warning_size_entry,
-        ) = self._create_spin_button_menu_item(
-            "Only When Longer Than (Songs)", 1, 1000, 1, "queue_replacement_warning_size"
+        self.queue_replacement_warning_size_entry = self._settings_spin_button(
+            play_queue,
+            "Only Ask When It Is Longer Than",
+            1,
+            1000,
+            1,
+            "queue_replacement_warning_size",
+            "Songs in the play queue which would be replaced.",
         )
-        vbox.add(queue_replacement_warning_size_box)
-        (
-            resume_prompt_timeout_box,
-            self.resume_prompt_timeout_entry,
-        ) = self._create_spin_button_menu_item(
-            "Hide Resume Prompt After (Seconds, 0 = Never)",
+        self.resume_prompt_timeout_entry = self._settings_spin_button(
+            play_queue,
+            "Hide the Resume Prompt After",
             0,
             600,
             1,
             "resume_prompt_timeout_seconds",
+            "Seconds; 0 keeps it until it is answered.",
         )
-        vbox.add(resume_prompt_timeout_box)
 
-        # ALBUMS SETTINGS
+        devices = playback.add_group("Devices")
+        self.chromecast_enabled_switch = self._settings_switch(
+            devices,
+            "Chromecast",
+            "chromecast_enabled",
+            "Look for Chromecast devices on the network to play on.",
+        )
+        self.upnp_enabled_switch = self._settings_switch(
+            devices,
+            "UPnP / DLNA",
+            "upnp_enabled",
+            "Look for UPnP / DLNA renderers on the network to play on.",
+        )
+
+        # The players' own settings: update() fills them in.
+        self.player_settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        playback.box.add(self.player_settings_box)
+
+        # LIBRARY
         # ==============================================================================
-        vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        vbox.add(self._create_label("Albums", name="menu-settings-separator"))
-        (
-            go_to_album_fallback_box,
-            self.go_to_album_fallback_combo,
-        ) = self._create_combo_menu_item(
+        library = add_page("library", "Library")
+        albums_group = library.add_group("Albums")
+        self.go_to_album_fallback_combo = self._settings_combo(
+            albums_group,
             "Go to Album From a Filtered View Sorts By",
             {t.name: label for t, label in albums.ALBUM_SORTS_LISTING_EVERY_ALBUM.items()},
             "go_to_album_fallback_sort",
-        )
-        go_to_album_fallback_box.set_tooltip_text(
             "Going to an album keeps the albums' sort when it shows every album. From "
             "one that shows only some (random, most played, most recently played, starred, "
-            "by year or by genre), it switches to this sort, so that the album is there."
+            "by year or by genre), it switches to this sort, so that the album is there.",
         )
-        vbox.add(go_to_album_fallback_box)
 
-        # SONG LIBRARY SETTINGS
-        # ==============================================================================
-        vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        vbox.add(self._create_label("Song Library", name="menu-settings-separator"))
-        (
-            song_library_sync_interval_box,
-            self.song_library_sync_interval_entry,
-        ) = self._create_spin_button_menu_item(
-            "Auto-Sync Every (Minutes, 0 = Off)", 0, 1440, 5, "song_library_sync_interval_minutes"
+        song_library = library.add_group("Song Library")
+        self.song_library_sync_interval_entry = self._settings_spin_button(
+            song_library,
+            "Sync Automatically Every",
+            0,
+            1440,
+            5,
+            "song_library_sync_interval_minutes",
+            "Minutes; 0 only syncs when asked to.",
         )
-        vbox.add(song_library_sync_interval_box)
-        (
-            song_library_sync_page_size_box,
-            self.song_library_sync_page_size_entry,
-        ) = self._create_spin_button_menu_item(
-            "Songs per Request When Syncing", 50, 1000, 50, "song_library_sync_page_size"
-        )
-        song_library_sync_page_size_box.set_tooltip_text(
+        self.song_library_sync_page_size_entry = self._settings_spin_button(
+            song_library,
+            "Songs per Request When Syncing",
+            50,
+            1000,
+            50,
+            "song_library_sync_page_size",
             "The sync's progress counts up in steps of this many songs. Fewer songs per "
-            "request show progress more often, but the whole sync takes longer."
+            "request show progress more often, but the whole sync takes longer.",
         )
-        vbox.add(song_library_sync_page_size_box)
-        (
-            song_library_sync_parallel_requests_box,
-            self.song_library_sync_parallel_requests_entry,
-        ) = self._create_spin_button_menu_item(
-            "Parallel Requests When Syncing", 1, 16, 1, "song_library_sync_parallel_requests"
-        )
-        song_library_sync_parallel_requests_box.set_tooltip_text(
+        self.song_library_sync_parallel_requests_entry = self._settings_spin_button(
+            song_library,
+            "Parallel Requests When Syncing",
+            1,
+            16,
+            1,
+            "song_library_sync_parallel_requests",
             "How many of those requests are sent to the server at a time. More make the "
-            "sync faster, as far as the server keeps up."
+            "sync faster, as far as the server keeps up.",
         )
-        vbox.add(song_library_sync_parallel_requests_box)
 
-        # DEVICES
+        downloads = library.add_group("Downloads")
+        self.allow_song_downloads_switch = self._settings_switch(
+            downloads, "Allow Song Downloads", "allow_song_downloads"
+        )
+        self.download_on_stream_switch = self._settings_switch(
+            downloads,
+            "Download Songs Which Are Streamed",
+            "download_on_stream",
+            "Keep a song which is played from the server, to play it from here next time.",
+        )
+        self.prefetch_songs_entry = self._settings_spin_button(
+            downloads,
+            "Songs to Fetch Ahead",
+            0,
+            10,
+            1,
+            "prefetch_amount",
+            "The next songs of the play queue are downloaded before they are played.",
+        )
+        self.max_concurrent_downloads_entry = self._settings_spin_button(
+            downloads, "Downloads at a Time", 0, 10, 1, "concurrent_download_limit"
+        )
+
+        # NOW PLAYING
         # ==============================================================================
-        vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        vbox.add(self._create_label("Devices", name="menu-settings-separator"))
-        chromecast_box, self.chromecast_enabled_switch = self._create_toggle_menu_button(
-            "Enable Chromecast", "chromecast_enabled"
+        now_playing_page = add_page("now-playing", "Now Playing")
+        size_group = now_playing_page.add_group(
+            "Size", "On top of growing with the window. The cover only grows as far as it fits."
         )
-        vbox.add(chromecast_box)
-        upnp_box, self.upnp_enabled_switch = self._create_toggle_menu_button(
-            "Enable UPnP / DLNA", "upnp_enabled"
+        self.now_playing_cover_size_scale = self._settings_scale(
+            size_group, "Cover", 50, 200, "now_playing_cover_size"
         )
-        vbox.add(upnp_box)
-
-        # PLAYER SETTINGS
-        # ==============================================================================
-        self.player_settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        vbox.add(self.player_settings_box)
-
-        # DOWNLOAD SETTINGS
-        # ==============================================================================
-        vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        vbox.add(self._create_label("Download Settings", name="menu-settings-separator"))
-
-        # Allow Song Downloads
-        (
-            allow_song_downloads,
-            self.allow_song_downloads_switch,
-        ) = self._create_toggle_menu_button("Allow Song Downloads", "allow_song_downloads")
-        vbox.add(allow_song_downloads)
-
-        # Download on Stream
-        (
-            download_on_stream,
-            self.download_on_stream_switch,
-        ) = self._create_toggle_menu_button(
-            "When Streaming, Also Download Song", "download_on_stream"
+        self.now_playing_text_size_scale = self._settings_scale(
+            size_group,
+            "Text",
+            50,
+            200,
+            "now_playing_text_size",
+            "The title of the song and what is under it. The lyrics have a size of their own.",
         )
-        vbox.add(download_on_stream)
-
-        # Prefetch Songs
-        (
-            prefetch_songs_box,
-            self.prefetch_songs_entry,
-        ) = self._create_spin_button_menu_item(
-            "Number of Songs to Prefetch", 0, 10, 1, "prefetch_amount"
+        details_group = now_playing_page.add_group(
+            "Song Details", "What is shown about the song under its title."
         )
-        vbox.add(prefetch_songs_box)
-
-        # Max Concurrent Downloads
-        (
-            max_concurrent_downloads,
-            self.max_concurrent_downloads_entry,
-        ) = self._create_spin_button_menu_item(
-            "Maximum Concurrent Downloads", 0, 10, 1, "concurrent_download_limit"
+        self.song_detail_switches = {
+            detail: self._settings_switch(details_group, label, f"now_playing_show_{detail}")
+            for detail, label in now_playing.SONG_DETAILS.items()
+        }
+        lyrics_group = now_playing_page.add_group("Lyrics")
+        self.lyrics_size_combo = self._settings_combo(
+            lyrics_group,
+            "Text Size",
+            {size: label for size, (label, _) in now_playing.LYRICS_SIZES.items()},
+            "now_playing_lyrics_size",
+            "On top of growing with the window.",
         )
-        vbox.add(max_concurrent_downloads)
-
-        scroll = Gtk.ScrolledWindow(
-            hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=True
+        self.lyrics_zoom_switch = self._settings_switch(
+            lyrics_group,
+            "Enlarge the Line Being Sung",
+            "now_playing_lyrics_zoom",
+            "When off, the line is only bold.",
         )
-        scroll.add(vbox)
-        window.add(scroll)
+        self.lyrics_follow_switch = self._settings_switch(
+            lyrics_group,
+            "Scroll Lyrics Without Times Along",
+            "now_playing_lyrics_follow",
+            "Lyrics which don't say when each line is sung scroll with the progress of "
+            "the song.",
+        )
+
+        self.lyrics_center_without_switch = self._settings_switch(
+            lyrics_group,
+            "Songs Without Lyrics Move to the Middle",
+            "now_playing_center_without_lyrics",
+            "On the Lyrics page, the song slides to the middle of the view while it has "
+            "no lyrics, and back to the side when the next one has them.",
+        )
+
+        visualizer_group = now_playing_page.add_group("Visualizer")
+        self.visualizer_enabled_switch = self._settings_switch(
+            visualizer_group,
+            "Show a Visualizer",
+            "visualizer_enabled",
+            "Only for playback on this computer. Also switched by the button at the top "
+            "of the Now Playing view.",
+        )
+        self.visualizer_type_combo = self._settings_combo(
+            visualizer_group, "Kind", visualizer_types(heavy=False), "visualizer_type"
+        )
+        self._visualizer_type_combo_heavy = False
+        self.visualizer_sensitivity_scale = self._settings_scale(
+            visualizer_group,
+            "Sensitivity",
+            25,
+            300,
+            "visualizer_sensitivity",
+            "How strongly the visualizers react. Raise it for quiet music, lower it "
+            "when everything is at the top all the time.",
+        )
+
+        heavy_group = now_playing_page.add_group(
+            "Resource-Heavy Visualizers",
+            "These take noticeably more processor time while the Now Playing view is "
+            "open: the music is measured in more detail and more is drawn.",
+        )
+        self.visualizer_heavy_switch = self._settings_switch(
+            heavy_group,
+            "Enable Resource-Heavy Visualizers",
+            "visualizer_heavy_enabled",
+            "Adds the kinds drawn along the bottom edge of the view (Edge Spectrum, "
+            "Edge Wave, Edge Mirror) and the ones drawn behind all of it (Cover Ring, "
+            "Ripples, Aurora, Bubbles, Warp Speed, Confetti).",
+        )
+        self.visualizer_ring_rotates_switch = self._settings_switch(
+            heavy_group,
+            "The Cover Ring Turns",
+            "visualizer_ring_rotates",
+            "When off, it turns back to where it started and stays there.",
+        )
+        self.visualizer_ring_split_switch = self._settings_switch(
+            heavy_group,
+            "Open the Cover Ring Under the Cover",
+            "visualizer_ring_split",
+            "Leaves a gap in the ring where the title of the song is.",
+        )
+        self.visualizer_ring_mirrored_switch = self._settings_switch(
+            heavy_group,
+            "Mirror the Cover Ring",
+            "visualizer_ring_mirrored",
+            "Both sides alike: the bass at the top (or at both ends of the opening) and "
+            "the treble opposite. When off, it goes from bass to treble once around.",
+        )
+        self.visualizer_ring_density_scale = self._settings_scale(
+            heavy_group,
+            "Bands of the Cover Ring",
+            100,
+            400,
+            "visualizer_ring_density",
+            "More than the ones which are measured are filled in between those: a "
+            "finer ring, which takes hardly more processor time.",
+        )
+        self.visualizer_ring_style_combo = self._settings_combo(
+            heavy_group, "The Cover Ring Is Drawn As", RING_STYLES, "visualizer_ring_style"
+        )
+        self.visualizer_ring_cover_shift_scale = self._settings_scale(
+            heavy_group,
+            "Move the Cover Down for the Cover Ring",
+            0,
+            100,
+            "visualizer_ring_cover_shift",
+            "So that the top of the ring fits in the view: how much of the room under "
+            "the song is used for it.",
+        )
+        self.visualizer_colorful_switch = self._settings_switch(
+            heavy_group,
+            "Colourful",
+            "visualizer_colorful",
+            "When off, the visualizers behind the view only use the colour of the theme.",
+        )
+
+        cover_group = now_playing_page.add_group(
+            "Moving Cover",
+            "One of the resource-heavy things: only while those are enabled. With or "
+            "without a visualizer shown.",
+        )
+        self.visualizer_cover_enabled_switch = self._settings_switch(
+            cover_group,
+            "The Cover Moves With the Music",
+            "visualizer_cover_enabled",
+            "Also switched by the button at the top of the Now Playing view.",
+        )
+        self.visualizer_cover_effect_combo = self._settings_combo(
+            cover_group,
+            "How",
+            COVER_EFFECTS,
+            "visualizer_cover_effect",
+            "Pulsing follows how loud the bass (or all of the music) is, and shakes "
+            "the cover when it gets intense. Bouncing looks for the beats, which "
+            "works well for some songs and not at all for others.",
+        )
+        self.visualizer_cover_bounciness_scale = self._settings_scale(
+            cover_group,
+            "Bounciness",
+            0,
+            300,
+            "visualizer_cover_bounciness",
+            "How far the cover shrinks and grows.",
+        )
+        self.visualizer_cover_shakiness_scale = self._settings_scale(
+            cover_group,
+            "Shake Sensitivity",
+            0,
+            300,
+            "visualizer_cover_shakiness",
+            "How readily the cover shakes when pulsing: higher shakes sooner and "
+            "harder, 0 never.",
+        )
+
+        # Everything on this page back to how it comes.
+        self.now_playing_reset_button = Gtk.Button(
+            label="Reset the Now Playing Settings",
+            halign=Gtk.Align.END,
+            tooltip_text="Sets everything on this page back to its default",
+        )
+        self.now_playing_reset_button.get_style_context().add_class("settings-reset")
+        self.now_playing_reset_button.connect(
+            "clicked", lambda _: self._emit_settings_change(now_playing_defaults())
+        )
+        now_playing_page.box.add(self.now_playing_reset_button)
         return window
+
+    def _create_player_int_setting(self, option_value: Any, emit_change: Callable) -> Gtk.Box:
+        """A number which is only changed once it is confirmed."""
+        int_editor_box = Gtk.Box()
+        entry = DigitsEntry(width_chars=8, text=str(option_value), sensitive=False)
+        int_editor_box.add(entry)
+        buttons_box = Gtk.Box()
+
+        edit_button = IconButton("document-edit-symbolic", relief=True)
+        confirm_button = IconButton("object-select-symbolic", relief=True)
+        cancel_button = IconButton("process-stop-symbolic", relief=True)
+
+        def on_edit_button_click(*a):
+            entry.set_sensitive(True)
+            buttons_box.remove(edit_button)
+            buttons_box.add(cancel_button)
+            buttons_box.add(confirm_button)
+            buttons_box.show_all()
+
+        def on_cancel_button_click(*a):
+            entry.set_text(str(option_value))
+            entry.set_sensitive(False)
+            buttons_box.remove(cancel_button)
+            buttons_box.remove(confirm_button)
+            buttons_box.add(edit_button)
+            buttons_box.show_all()
+
+        edit_button.connect("clicked", on_edit_button_click)
+        confirm_button.connect("clicked", partial(emit_change, lambda _: int(entry.get_text())))
+        cancel_button.connect("clicked", on_cancel_button_click)
+        buttons_box.add(edit_button)
+        int_editor_box.add(buttons_box)
+        return int_editor_box
+
+    def _settings_switch(
+        self,
+        group: SettingsGroup,
+        label: str,
+        settings_name: str,
+        description: Optional[str] = None,
+    ) -> Gtk.Switch:
+        switch = Gtk.Switch(active=True)
+        switch.connect(
+            "notify::active",
+            lambda *_: self._emit_settings_change({settings_name: switch.get_active()}),
+        )
+        group.add_row(label, switch, description)
+        return switch
+
+    def _settings_spin_button(
+        self,
+        group: SettingsGroup,
+        label: str,
+        low: int,
+        high: int,
+        step: int,
+        settings_name: str,
+        description: Optional[str] = None,
+    ) -> Gtk.SpinButton:
+        entry = Gtk.SpinButton.new_with_range(low, high, step)
+        entry.connect(
+            "value-changed",
+            lambda *_: self._emit_settings_change({settings_name: int(entry.get_value())}),
+        )
+        group.add_row(label, entry, description)
+        return entry
+
+    def _settings_scale(
+        self,
+        group: SettingsGroup,
+        label: str,
+        low: int,
+        high: int,
+        settings_name: str,
+        description: Optional[str] = None,
+    ) -> Gtk.Scale:
+        """A setting which is a percentage, chosen with a slider (100 is marked)."""
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, 5)
+        scale.set_size_request(220, -1)
+        scale.set_value_pos(Gtk.PositionType.LEFT)
+        if low < 100 < high:
+            scale.add_mark(100, Gtk.PositionType.BOTTOM, None)
+        scale.connect("format-value", lambda _, value: f"{int(value)}%")
+        pending: List[int] = []
+
+        def emit() -> bool:
+            pending.clear()
+            self._emit_settings_change({settings_name: int(scale.get_value())})
+            return False
+
+        def on_change(_: Gtk.Scale):
+            # Not for every step of dragging it: every change saves the settings.
+            for timeout in pending:
+                GLib.source_remove(timeout)
+            pending.clear()
+            pending.append(GLib.timeout_add(SETTINGS_SCALE_DELAY_MS, emit))
+
+        scale.connect("value-changed", on_change)
+        scale.connect("destroy", lambda _: [GLib.source_remove(t) for t in pending])
+        group.add_row(label, scale, description)
+        return scale
+
+    def _settings_combo(
+        self,
+        group: SettingsGroup,
+        label: str,
+        options: Dict[str, str],
+        settings_name: str,
+        description: Optional[str] = None,
+    ) -> Gtk.ComboBoxText:
+        """A setting chosen from ``options`` (value -> label)."""
+
+        def on_change(combo: Gtk.ComboBoxText):
+            if (value := combo.get_active_id()) is not None:
+                self._emit_settings_change({settings_name: value})
+
+        combo = Gtk.ComboBoxText()
+        for value, option_label in options.items():
+            combo.append(value, option_label)
+        combo.connect("changed", on_change)
+        group.add_row(label, combo, description)
+        return combo
 
     def _show_settings(self, *args):
         self.server_connection_popover.popdown()
@@ -1167,6 +1575,37 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._prompt_confirm_clear_cache(title, detail_text) == Gtk.ResponseType.YES:
             AdapterManager.clear_entire_cache()
             self.emit("refresh-window", {}, True)
+
+    def _on_tab_button_release(self, *args) -> bool:
+        self.show_now_playing(False)
+        return False
+
+    def _show_about(self, *args) -> Gtk.AboutDialog:
+        self.server_connection_popover.popdown()
+        about = Gtk.AboutDialog(
+            transient_for=self,
+            modal=True,
+            program_name="Sublime Music (Plus)",
+            version=__version__,
+            comments=(
+                "A native GTK client for Subsonic-compatible music servers.\n"
+                "A maintained fork of Sublime Music, with fixes and extra features.\n\n"
+                f"GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}."
+                f"{Gtk.get_micro_version()}  •  Python {platform.python_version()}"
+            ),
+            website=ABOUT_WEBSITE,
+            website_label="Source code and bug reports",
+            license_type=Gtk.License.GPL_3_0,
+            authors=["Sumner Evans (Sublime Music)", "The Sublime Music (Plus) contributors"],
+        )
+        try:
+            icon_file = str(resolve_path("ui/icons/sublime-music.svg"))
+            about.set_logo(GdkPixbuf.Pixbuf.new_from_file_at_size(icon_file, 128, 128))
+        except Exception:
+            about.set_logo_icon_name("sublime-music")
+        about.connect("response", lambda dialog, _: dialog.destroy())
+        about.present()
+        return about
 
     def _on_downloads_menu_clicked(self, *args):
         self.downloads_popover.popup()

@@ -52,12 +52,54 @@
     margin-right: 15px;
 }
 
-#settings-box {
-  margin: 10px 12px;
+/* ********** Settings Window ********** */
+#settings-sidebar {
+  min-width: 170px;
 }
 
-#settings-box separator {
-  margin: 8px 0;
+#settings-sidebar row {
+  padding: 10px 14px;
+}
+
+.settings-page {
+  margin: 6px 26px 24px 26px;
+}
+
+.settings-group-title {
+  font-weight: bold;
+  font-size: 1.1em;
+  margin: 20px 2px 8px 2px;
+}
+
+.settings-group-description {
+  opacity: 0.65;
+  margin: -2px 2px 10px 2px;
+}
+
+.settings-list {
+  border: 1px solid @borders;
+  border-radius: 8px;
+  background-color: @theme_base_color;
+}
+
+.settings-list row {
+  padding: 10px 14px;
+  border-bottom: 1px solid alpha(@borders, 0.6);
+  background: transparent;
+}
+
+.settings-list row:last-child {
+  border-bottom: none;
+}
+
+.settings-reset {
+  margin-top: 4px;
+  margin-bottom: 12px;
+}
+
+.settings-row-description {
+  opacity: 0.6;
+  font-size: 0.9em;
 }
 
 #icon-button-box image {
@@ -250,11 +292,6 @@ entry.invalid {
   margin: 10px;
 }
 
-#play-queue-playing-icon {
-  min-height: 40px;
-  min-width: 40px;
-}
-
 #play-queue-row-image {
   min-height: 50px;
   min-width: 50px;
@@ -391,4 +428,77 @@ entry.invalid {
 .app-notification.frame {
   border-radius: 5px 5px 0 0;
   background-image: linear-gradient(to top, rgba(0, 0, 0, 0.2), transparent 2px);
+}
+
+/* ********** Now Playing ********** */
+/* It slides over the tabs, so it must not be see-through. */
+#now-playing {
+  background-color: @theme_bg_color;
+}
+
+#player-controls-album-artwork {
+  transition: opacity 200ms ease-in-out;
+}
+
+#player-controls-album-artwork.hovered {
+  opacity: 0.35;
+}
+
+#player-controls-album-artwork-arrow {
+  color: @theme_fg_color;
+  opacity: 0;
+  transition: opacity 200ms ease-in-out;
+}
+
+#player-controls-album-artwork-arrow.hovered {
+  opacity: 1;
+}
+
+#now-playing-artwork {
+  border-radius: 6px;
+}
+
+/* The font sizes of the view follow its size: see FONT_PX in now_playing.py. */
+#now-playing-title {
+  font-weight: bold;
+}
+
+#now-playing-album,
+#now-playing-format,
+#now-playing-lyrics-message {
+  opacity: 0.7;
+}
+
+#now-playing-lyrics,
+#now-playing-lyrics row {
+  background: transparent;
+}
+
+/* The scenes of the visualizer are drawn behind the lyrics. */
+#now-playing scrolledwindow,
+#now-playing viewport {
+  background: transparent;
+}
+
+#now-playing-lyrics .lyrics-line {
+  padding: 0.45em 14px;
+  border-radius: 8px;
+  transition: opacity 250ms ease-in-out;
+}
+
+/* The line being sung; now_playing.py makes it bigger too (LYRICS_SUNG_ZOOM). */
+#now-playing-lyrics .lyrics-line .sung {
+  font-weight: bold;
+}
+
+/* Synced lyrics: everything but the line being sung steps back... */
+#now-playing-lyrics.synced .lyrics-line {
+  opacity: 0.45;
+}
+
+/* ...and the line under the pointer comes forward: a click plays from there. (The
+   list tells: to GTK, a line is under the pointer wherever it is level with it.) */
+#now-playing-lyrics.synced .lyrics-line.pointed,
+#now-playing-lyrics.synced .lyrics-line.current {
+  opacity: 1;
 }

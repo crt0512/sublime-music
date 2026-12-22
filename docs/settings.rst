@@ -87,6 +87,66 @@ Maximum Concurrent Downloads : (``int``)
     Specifies the maximum number of songs that should be downloaded at the same
     time.
 
+Now Playing Settings
+--------------------
+
+The "Now Playing" page of the settings window is about the Now Playing view (the one
+which slides up when the cover in the player controls is clicked). The button at the
+bottom of the page sets all of it back to the defaults.
+
+Size: Cover / Text : (50% to 200%, default 100%)
+    How big the cover and the text about the song (its title and what is under it)
+    are, on top of growing with the window. The cover only grows as far as it fits.
+
+Song Details: Artist / Album / Year / File Format / Bit Rate : (``bool``, default on)
+    What is shown about the song under its title.
+
+Text Size : (Small | Normal | Large | Huge)
+    The size of the lyrics.
+
+Enlarge the Line Being Sung : (``bool``, default on)
+    Whether the line of synced lyrics which is being sung grows. When off, it is only
+    bold.
+
+Scroll Lyrics Without Times Along : (``bool``, default on)
+    Lyrics which don't say when each line is sung scroll with the progress of the
+    song.
+
+Songs Without Lyrics Move to the Middle : (``bool``, default on)
+    On the Lyrics page, the song slides to the middle of the view while it has no
+    lyrics, and back to the side when the next one has them.
+
+Show a Visualizer / Kind : (``bool``, default off / Bars | Mirrored Bars | Blocks | Wave)
+    A visualizer of the music under the song. Only for playback on this computer.
+    Also switched by the button at the top of the Now Playing view.
+
+Sensitivity : (25% to 300%, default 100%)
+    How strongly the visualizers react to the music.
+
+Enable Resource-Heavy Visualizers : (``bool``, default off)
+    Adds the kinds drawn along the bottom edge of the view and the ones drawn behind
+    all of it (Cover Ring, Ripples, Aurora, Bubbles, Warp Speed, Confetti), and
+    lets the cover move with the music. These take noticeably more processor time
+    while the Now Playing view is open (about a quarter of a processor core instead
+    of an eighth).
+
+The Cover Ring : turns / is open under the cover / is mirrored / bands / drawn as / cover moved down
+    How the Cover Ring looks: whether it turns, whether it leaves a gap where the
+    title of the song is, whether both of its sides are alike, how many bands it
+    shows (the ones beyond those which are measured are filled in between them),
+    whether it is drawn as rays, a wave or dots, and how far the cover moves down to
+    make room for the top of the ring.
+
+Colourful : (``bool``, default on)
+    When off, the visualizers behind the view only use the colour of the theme.
+
+Moving Cover : (``bool``, default off; Pulse and Shake With the Bass | Pulse and Shake With the Volume | Bounce to the Beat)
+    The cover moves with the music: it pulses with how loud the bass (or all of the
+    music) is and shakes when it gets intense, or bounces to the beats it finds. Bounciness (0% to 300%)
+    is how far it shrinks and grows, Shake Sensitivity (0% to 300%) how readily it
+    shakes (0 never). Needs the resource-heavy visualizers enabled; also switched by
+    the button at the top of the Now Playing view.
+
 Playlist Sorting and Refresh
 ----------------------------
 

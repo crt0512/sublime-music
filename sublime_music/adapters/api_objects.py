@@ -4,6 +4,7 @@ Defines the objects that are returned by adapter methods.
 
 import abc
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, lru_cache, partial
 from typing import (
@@ -21,6 +22,21 @@ from typing import (
 )
 
 from thefuzz import fuzz
+
+
+@dataclass
+class LyricsLine:
+    text: str
+    # When the line is sung, if the lyrics are synced.
+    start: Optional[timedelta] = None
+
+
+@dataclass
+class Lyrics:
+    """The lyrics of a song. ``synced`` means that every line has its ``start``."""
+
+    lines: List[LyricsLine] = field(default_factory=list)
+    synced: bool = False
 
 
 class Genre(abc.ABC):

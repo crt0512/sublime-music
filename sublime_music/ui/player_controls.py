@@ -1,7 +1,8 @@
 import copy
 import math
+import os
 from datetime import timedelta
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import bleach
@@ -10,7 +11,6 @@ from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Gtk, Pango
 from ..adapters import AdapterManager, Result, SongCacheStatus
 from ..adapters.api_objects import Song
 from ..config import AppConfiguration
-from ..util import resolve_path
 from . import util
 from .common import IconButton, IconToggleButton, RatingButtonBox, SpinnerImage
 from .common.rating_button import RatingButton
@@ -54,6 +54,31 @@ class _SongScrubber(Gtk.Scale):
 QUEUE_OPEN_SCROLL_DELAY_MS = 100
 
 
+@lru_cache(maxsize=1024)
+def _play_queue_cover(filename: str, modified: float) -> Optional[GdkPixbuf.Pixbuf]:
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file_at_scale(filename, 50, 50, True)
+    except GLib.Error:
+        return None
+
+
+def play_queue_cover(filename: Optional[str]) -> Optional[GdkPixbuf.Pixbuf]:
+    """
+    The cover of a song in the play queue, at the size it is listed.
+
+    The list asks for it every time it draws a row (many times a second while it is
+    scrolled), so the decoded and scaled image is kept: reading the file each time is
+    what made scrolling the queue lag. A file which is replaced is read anew.
+    """
+    if not filename:
+        return None
+    try:
+        modified = os.stat(filename).st_mtime
+    except OSError:
+        return None
+    return _play_queue_cover(filename, modified)
+
+
 class PlayerControls(Gtk.ActionBar):
     """
     Defines the player controls panel that appears at the bottom of the window.
@@ -70,6 +95,8 @@ class PlayerControls(Gtk.ActionBar):
             (int, object, object),
         ),
         "song-rated": (GObject.SignalFlags.RUN_FIRST, GObject.TYPE_NONE, ()),
+        # The cover was clicked: show (or leave) the Now Playing view.
+        "now-playing-toggled": (GObject.SignalFlags.RUN_FIRST, GObject.TYPE_NONE, ()),
         "songs-removed": (GObject.SignalFlags.RUN_FIRST, GObject.TYPE_NONE, (object,)),
         "refresh-window": (
             GObject.SignalFlags.RUN_FIRST,
@@ -81,6 +108,8 @@ class PlayerControls(Gtk.ActionBar):
     editing_play_queue_song_list: bool = False
     reordering_play_queue_song_list: bool = False
     current_song = None
+    # Called with the position in the song whenever it is known anew.
+    on_progress: Optional[Callable[[Optional[timedelta]], None]] = None
     _scrubber_duration: Optional[timedelta] = None
     current_device = None
     current_playing_index: Optional[int] = None
@@ -495,6 +524,8 @@ class PlayerControls(Gtk.ActionBar):
         song_stream_cache_progress: Optional[timedelta],
     ):
         self._scrubber_duration = duration
+        if self.on_progress:
+            self.on_progress(current)
         if current is None or duration is None:
             self.song_duration_label.set_text("-:--")
             self.song_progress_label.set_text("-:--")
@@ -601,13 +632,16 @@ class PlayerControls(Gtk.ActionBar):
             # list out: before that the tree view has nowhere to scroll to.
             GLib.timeout_add(QUEUE_OPEN_SCROLL_DELAY_MS, self.scroll_to_playing_song)
 
-    def scroll_to_playing_song(self) -> bool:
-        """Scrolls the queue list so that the playing song is a little below its top."""
+    def scroll_to_playing_song(self, play_queue_list: Optional[Gtk.TreeView] = None) -> bool:
+        """
+        Scrolls the queue list (the popover's, or the given one) so that the playing
+        song is a little below its top.
+        """
         index = self.current_playing_index
         row = None if index is None else index - self.play_queue_window_start
         if row is not None and 0 <= row < len(self.play_queue_store):
             path = Gtk.TreePath.new_from_indices([row])
-            self.play_queue_list.scroll_to_cell(path, None, True, 0.15, 0)
+            (play_queue_list or self.play_queue_list).scroll_to_cell(path, None, True, 0.15, 0)
         return False
 
     def on_song_activated(self, t: Any, idx: Gtk.TreePath, c: Any):
@@ -759,6 +793,38 @@ class PlayerControls(Gtk.ActionBar):
 
         return False
 
+    def _pointer_on_album_art(self, event: Any) -> bool:
+        allocation = self.album_art_button.get_allocation()
+        return 0 <= event.x < allocation.width and 0 <= event.y < allocation.height
+
+    def _on_album_art_button_release(self, _: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        # On release, like a button: every click counts (a quick second click arrives
+        # as a double click, of which the press is a different kind of event), and a
+        # click can still be abandoned by moving off the cover.
+        if event.button != 1 or not self._pointer_on_album_art(event):
+            return False
+        self.emit("now-playing-toggled")
+        return True
+
+    def _on_album_art_hover(self, _: Gtk.Widget, event: Gdk.EventCrossing, hover: bool) -> bool:
+        # The pointer is also reported as leaving when it didn't: while a button is
+        # held (a grab), or when a tooltip pops up under it.
+        if not hover and self._pointer_on_album_art(event):
+            return False
+        for widget in (self.album_art.image, self.album_art_arrow):
+            style = widget.get_style_context()
+            (style.add_class if hover else style.remove_class)("hovered")
+        return False
+
+    def set_now_playing_shown(self, shown: bool):
+        """Tells the cover which way the Now Playing view goes when it is clicked."""
+        self.album_art_arrow.set_from_icon_name(
+            "chevron-down-symbolic" if shown else "chevron-up-symbolic", Gtk.IconSize.DND
+        )
+        self.album_art_button.set_tooltip_text(
+            "Back to the library" if shown else "Show what is playing, with lyrics and the queue"
+        )
+
     def on_song_title_button_press(self, widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
         index = self.current_playing_index
         if (
@@ -826,6 +892,109 @@ class PlayerControls(Gtk.ActionBar):
         else:
             self.reordering_play_queue_song_list = True
 
+    def create_play_queue_view(self) -> Gtk.TreeView:
+        """
+        A list of the play queue: covers, titles, the playing song marked. Double click
+        plays a song, right click opens its menu, and the songs can be dragged around.
+        Every such list shows the same model, so the popover's and the Now Playing
+        view's are always alike.
+        """
+        play_queue_list = Gtk.TreeView(
+            model=self.play_queue_store,
+            headers_visible=False,
+        )
+        selection = play_queue_list.get_selection()
+        selection.set_mode(Gtk.SelectionMode.MULTIPLE)
+        selection.set_select_function(lambda _, model, path, current: model[path[0]][0])
+
+        def theme_color(name: str) -> Optional[Gdk.RGBA]:
+            found, color = play_queue_list.get_style_context().lookup_color(name)
+            return color if found else None
+
+        def playing_background(cell: Gtk.CellRenderer, playing: bool):
+            # The song which is playing is highlighted the way a selected row is.
+            color = theme_color("theme_selected_bg_color") if playing else None
+            cell.set_property("cell-background-rgba", color)
+
+        # Album Art column.
+        def filename_to_pixbuf(
+            column: Any,
+            cell: Gtk.CellRendererPixbuf,
+            model: Gtk.ListStore,
+            tree_iter: Gtk.TreeIter,
+            flags: Any,
+        ):
+            cell.set_property("sensitive", model.get_value(tree_iter, 0))
+            playing_background(cell, model.get_value(tree_iter, 3))
+            pixbuf = play_queue_cover(model.get_value(tree_iter, 1))
+            if pixbuf is None:
+                cell.set_property("icon_name", "")
+            else:
+                cell.set_property("pixbuf", pixbuf)
+
+        renderer = Gtk.CellRendererPixbuf()
+        renderer.set_fixed_size(55, 60)
+        column = Gtk.TreeViewColumn("", renderer)
+        column.set_cell_data_func(renderer, filename_to_pixbuf)
+        column.set_resizable(True)
+        play_queue_list.append_column(column)
+
+        def title_background(
+            column: Any,
+            cell: Gtk.CellRendererText,
+            model: Gtk.ListStore,
+            tree_iter: Gtk.TreeIter,
+            flags: Any,
+        ):
+            playing = model.get_value(tree_iter, 3)
+            playing_background(cell, playing)
+            cell.set_property("weight", Pango.Weight.BOLD if playing else Pango.Weight.NORMAL)
+            color = theme_color("theme_selected_fg_color") if playing else None
+            cell.set_property("foreground-rgba", color)
+
+        renderer = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+        column = Gtk.TreeViewColumn("", renderer, markup=2, sensitive=0)
+        column.set_cell_data_func(renderer, title_background)
+        play_queue_list.append_column(column)
+
+        util.make_reorderable(play_queue_list)
+        play_queue_list.connect("row-activated", self.on_song_activated)
+        play_queue_list.connect("button-press-event", self.on_play_queue_button_press)
+
+        # A click on the only selected song unselects it again (on release, and not
+        # when it was a double click or the start of dragging it somewhere).
+        unselect: List[Optional[Gtk.TreePath]] = [None]
+
+        def on_press(tree: Gtk.TreeView, event: Gdk.EventButton) -> bool:
+            unselect[0] = None
+            modifiers = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+            if (
+                event.type == Gdk.EventType.BUTTON_PRESS
+                and event.button == 1
+                and not event.state & modifiers
+                and event.window == tree.get_bin_window()
+                and (clicked := tree.get_path_at_pos(int(event.x), int(event.y)))
+            ):
+                _, selected = selection.get_selected_rows()
+                if len(selected) == 1 and selected[0] == clicked[0]:
+                    unselect[0] = clicked[0]
+            return False
+
+        def on_release(tree: Gtk.TreeView, event: Gdk.EventButton) -> bool:
+            path, unselect[0] = unselect[0], None
+            if path is not None and event.button == 1:
+                selection.unselect_path(path)
+            return False
+
+        def forget(*_: Any):
+            unselect[0] = None
+
+        play_queue_list.connect("button-press-event", on_press)
+        play_queue_list.connect("button-release-event", on_release)
+        play_queue_list.connect("drag-begin", forget)
+        play_queue_list.connect("row-activated", forget)
+        return play_queue_list
+
     def create_song_display(self) -> Gtk.Box:
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
 
@@ -833,7 +1002,36 @@ class PlayerControls(Gtk.ActionBar):
             image_name="player-controls-album-artwork",
             image_size=70,
         )
-        box.pack_start(self.album_art, False, False, 0)
+        # The cover opens the Now Playing view (and closes it again). Hovering it greys
+        # it and shows an arrow for the way the view will go (both fade, see the CSS).
+        self.album_art_arrow = Gtk.Image.new_from_icon_name(
+            "chevron-up-symbolic", Gtk.IconSize.DND
+        )
+        self.album_art_arrow.set_name("player-controls-album-artwork-arrow")
+        self.album_art_arrow.set_halign(Gtk.Align.CENTER)
+        self.album_art_arrow.set_valign(Gtk.Align.CENTER)
+        self.album_art.add_overlay(self.album_art_arrow)
+        # What lies over the cover has a window of its own, which would take the
+        # pointer away from the cover wherever it is: let it through instead.
+        for overlaid in (self.album_art_arrow, self.album_art.spinner):
+            self.album_art.set_overlay_pass_through(overlaid, True)
+
+        # Above its child, so that the pointer is on the event box wherever it is on
+        # the cover (the arrow and the spinner included), for hovering and for clicks.
+        self.album_art_button = Gtk.EventBox(visible_window=False, above_child=True)
+        self.album_art_button.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+        )
+        self.album_art_button.connect("button-press-event", lambda *_: True)
+        self.album_art_button.connect("button-release-event", self._on_album_art_button_release)
+        self.album_art_button.connect("enter-notify-event", self._on_album_art_hover, True)
+        self.album_art_button.connect("leave-notify-event", self._on_album_art_hover, False)
+        self.album_art_button.add(self.album_art)
+        box.pack_start(self.album_art_button, False, False, 0)
+        self.set_now_playing_shown(False)
 
         details_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         details_box.pack_start(Gtk.Box(), True, True, 0)
@@ -1116,73 +1314,7 @@ class PlayerControls(Gtk.ActionBar):
             bool,  # playing
             str,  # song ID
         )
-        self.play_queue_list = Gtk.TreeView(
-            model=self.play_queue_store,
-            headers_visible=False,
-        )
-        selection = self.play_queue_list.get_selection()
-        selection.set_mode(Gtk.SelectionMode.MULTIPLE)
-        selection.set_select_function(lambda _, model, path, current: model[path[0]][0])
-
-        # Album Art column. This function defines what image to use for the play queue
-        # song icon.
-        def filename_to_pixbuf(
-            column: Any,
-            cell: Gtk.CellRendererPixbuf,
-            model: Gtk.ListStore,
-            tree_iter: Gtk.TreeIter,
-            flags: Any,
-        ):
-            cell.set_property("sensitive", model.get_value(tree_iter, 0))
-            filename = model.get_value(tree_iter, 1)
-            if not filename:
-                cell.set_property("icon_name", "")
-                return
-
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(filename, 50, 50, True)
-
-            # If this is the playing song, then overlay the play icon.
-            if model.get_value(tree_iter, 3):
-                play_overlay_pixbuf = GdkPixbuf.Pixbuf.new_from_file(
-                    str(resolve_path("ui/images/play-queue-play.png"))
-                )
-
-                # The cover keeps its aspect ratio, so it can be smaller than 50x50 in
-                # one direction: fit the overlay into it, centred, or GdkPixbuf refuses
-                # to draw past the cover's edge.
-                width, height = pixbuf.get_width(), pixbuf.get_height()
-                ow, oh = play_overlay_pixbuf.get_width(), play_overlay_pixbuf.get_height()
-                scale = min(width / ow, height / oh)
-                play_overlay_pixbuf.composite(
-                    pixbuf,
-                    0,
-                    0,
-                    width,
-                    height,
-                    (width - ow * scale) / 2,
-                    (height - oh * scale) / 2,
-                    scale,
-                    scale,
-                    GdkPixbuf.InterpType.BILINEAR,
-                    200,
-                )
-
-            cell.set_property("pixbuf", pixbuf)
-
-        renderer = Gtk.CellRendererPixbuf()
-        renderer.set_fixed_size(55, 60)
-        column = Gtk.TreeViewColumn("", renderer)
-        column.set_cell_data_func(renderer, filename_to_pixbuf)
-        column.set_resizable(True)
-        self.play_queue_list.append_column(column)
-
-        renderer = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
-        column = Gtk.TreeViewColumn("", renderer, markup=2, sensitive=0)
-        self.play_queue_list.append_column(column)
-
-        util.make_reorderable(self.play_queue_list)
-        self.play_queue_list.connect("row-activated", self.on_song_activated)
-        self.play_queue_list.connect("button-press-event", self.on_play_queue_button_press)
+        self.play_queue_list = self.create_play_queue_view()
 
         # Set up drag-and-drop on the song list for editing the order of the
         # playlist.

@@ -1,3 +1,4 @@
+import os
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,7 +9,7 @@ import pytest
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gtk  # noqa: E402
 
 from sublime_music.ui import player_controls  # noqa: E402
 
@@ -282,3 +283,102 @@ def test_queue_list_scrolls_to_the_playing_song(long_queue, monkeypatch: pytest.
     scroll.reset_mock()
     widget.scroll_to_playing_song()
     scroll.assert_not_called()
+
+
+def test_queue_covers_are_decoded_once_and_again_when_the_file_changes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    cover = tmp_path / "cover.png"
+    GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 200, 100).savev(
+        str(cover), "png", [], []
+    )
+    decoded = []
+    decode = GdkPixbuf.Pixbuf.new_from_file_at_scale
+
+    def counting(*args):
+        decoded.append(args[0])
+        return decode(*args)
+
+    monkeypatch.setattr(GdkPixbuf.Pixbuf, "new_from_file_at_scale", counting)
+    player_controls._play_queue_cover.cache_clear()
+
+    first = player_controls.play_queue_cover(str(cover))
+    assert (first.get_width(), first.get_height()) == (50, 25)
+    # Drawing the row again (as scrolling does, over and over) reads nothing.
+    assert all(player_controls.play_queue_cover(str(cover)) is first for _ in range(50))
+    assert len(decoded) == 1
+
+    os.utime(cover, (1, 1))  # replaced
+    assert player_controls.play_queue_cover(str(cover)) is not first
+    assert len(decoded) == 2
+
+    assert player_controls.play_queue_cover(None) is None
+    assert player_controls.play_queue_cover("") is None
+    assert player_controls.play_queue_cover(str(tmp_path / "gone.png")) is None
+    (tmp_path / "broken.png").write_text("not a picture")
+    assert player_controls.play_queue_cover(str(tmp_path / "broken.png")) is None
+
+
+def test_the_playing_song_is_highlighted_in_the_queue_list(long_queue):
+    long_queue.widget.update(long_queue.config)
+    view = long_queue.widget.create_play_queue_view()
+    window = Gtk.OffscreenWindow()
+    window.add(view)
+    window.show_all()
+    try:
+        store = long_queue.widget.play_queue_store
+        playing = [index for index, row in enumerate(store) if row[3]]
+        assert len(playing) == 1
+        for column in view.get_columns():
+            (cell,) = column.get_cells()
+            column.cell_set_cell_data(store, store.get_iter(playing[0]), False, False)
+            highlight = cell.get_property("cell-background-rgba")
+            # The way a selected row looks.
+            _, selected = view.get_style_context().lookup_color("theme_selected_bg_color")
+            assert cell.get_property("cell-background-set") and highlight.equal(selected)
+            other = playing[0] - 1 if playing[0] else playing[0] + 1
+            column.cell_set_cell_data(store, store.get_iter(other), False, False)
+            assert not cell.get_property("cell-background-set")
+    finally:
+        window.destroy()
+
+
+def test_clicking_the_only_selected_song_of_the_queue_unselects_it(long_queue):
+    long_queue.widget.update(long_queue.config)
+    view = long_queue.widget.create_play_queue_view()
+    window = Gtk.OffscreenWindow()
+    window.set_default_size(400, 600)
+    window.add(view)
+    window.show_all()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    selection = view.get_selection()
+    try:
+
+        def click(row, kind=Gdk.EventType.BUTTON_PRESS, state=0, release=True):
+            area = view.get_cell_area(Gtk.TreePath.new_from_indices([row]), view.get_column(1))
+            for event_type in (kind, Gdk.EventType.BUTTON_RELEASE)[: 2 if release else 1]:
+                event = Gdk.Event.new(event_type)
+                event.window = view.get_bin_window()
+                event.button, event.x, event.y = 1, area.x + 5, area.y + 5
+                event.state = state
+                name = "release" if event_type == Gdk.EventType.BUTTON_RELEASE else "press"
+                view.emit(f"button-{name}-event", event)
+
+        def selected():
+            return [path.get_indices()[0] for path in selection.get_selected_rows()[1]]
+
+        selection.select_path(Gtk.TreePath.new_from_indices([3]))
+        click(3)
+        assert selected() == []
+
+        # Not when it is double clicked (played) or one of several.
+        selection.select_path(Gtk.TreePath.new_from_indices([3]))
+        click(3, release=False)
+        click(3, Gdk.EventType._2BUTTON_PRESS)
+        assert selected() == [3]
+        selection.select_path(Gtk.TreePath.new_from_indices([4]))
+        click(3)
+        assert 3 in selected()
+    finally:
+        window.destroy()

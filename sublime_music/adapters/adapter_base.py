@@ -33,7 +33,17 @@ except Exception:
     keyring_imported = False
 
 from ..util import this_decade
-from .api_objects import Album, Artist, Directory, Genre, Playlist, PlayQueue, SearchResult, Song
+from .api_objects import (
+    Album,
+    Artist,
+    Directory,
+    Genre,
+    Lyrics,
+    Playlist,
+    PlayQueue,
+    SearchResult,
+    Song,
+)
 
 
 class SongCacheStatus(Enum):
@@ -626,6 +636,13 @@ class Adapter(abc.ABC):
         return False
 
     @property
+    def can_get_song_lyrics(self) -> bool:
+        """
+        Whether or not the adapter supports :class:`get_song_lyrics`.
+        """
+        return False
+
+    @property
     def can_get_artist_info(self) -> bool:
         """
         Whether or not the adapter supports :class:`get_artist_info`.
@@ -807,6 +824,17 @@ class Adapter(abc.ABC):
         :returns: The :class:`sublime_music.adapters.api_objects.Song`.
         """
         raise self._check_can_error("get_song_details")
+
+    def get_song_lyrics(self, song: Song) -> Optional[Lyrics]:
+        """
+        Get the lyrics of the given song.
+
+        :param song: The song (not just its ID: some servers look lyrics up by title and
+            artist).
+        :returns: The :class:`sublime_music.adapters.api_objects.Lyrics`, or ``None`` if
+            there are none for the song.
+        """
+        raise self._check_can_error("get_song_lyrics")
 
     def scrobble_song(self, song: Song):
         """

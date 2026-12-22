@@ -9,6 +9,8 @@ from time import sleep
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple
 
+from unittest.mock import Mock
+
 import pytest
 from dateutil.tz import tzutc
 
@@ -164,6 +166,65 @@ def test_ping_status(adapter: SubsonicAdapter):
     adapter._last_ping_timestamp.value = 0.0  # type: ignore
     adapter._set_ping_status()
     assert adapter.ping_status
+
+
+def _run_ping_loop(adapter: SubsonicAdapter, monkeypatch, answers_after: int, n: int = 5):
+    """Runs the background ping loop right here; the server answers the nth ping."""
+    from sublime_music.adapters.subsonic import adapter as adapter_module
+
+    waits: List[float] = []
+    pings: List[int] = []
+
+    def ping(url: str, timeout: int = 2, **kwargs: Any):
+        pings.append(timeout)
+        if len(pings) < answers_after:
+            adapter._server_available.value = False  # type: ignore
+            adapter._last_ping_timestamp.value = datetime.now().timestamp()  # type: ignore
+            raise Exception("no answer")
+        adapter._server_available.value = True  # type: ignore
+
+    monkeypatch.setattr(adapter_module, "exit_when_parent_dies", lambda: None)
+    monkeypatch.setattr(adapter_module.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(adapter_module, "sleep", waits.append)
+    monkeypatch.setattr(adapter, "_get_json", ping)
+    adapter._check_ping_thread(n)
+    return pings, waits
+
+
+def test_pings_go_on_until_the_server_answers(adapter: SubsonicAdapter, monkeypatch):
+    # The request which failed just now must not make the retries be skipped as "pinged
+    # a moment ago", and the pings don't give up after the first few.
+    adapter._last_ping_timestamp.value = datetime.now().timestamp()  # type: ignore
+    pings, waits = _run_ping_loop(adapter, monkeypatch, answers_after=9)
+    assert len(pings) == 9
+    assert adapter.ping_status
+    # The waits double, then stay at the retry interval.
+    assert waits == [1, 2, 4, 8, 16, 30, 30, 30]
+    assert max(pings) == 12  # the timeouts stop growing too
+
+
+def test_one_ping_is_enough_for_a_server_which_answers(adapter: SubsonicAdapter, monkeypatch):
+    adapter._server_available.value = True  # type: ignore  # from before, maybe stale
+    pings, waits = _run_ping_loop(adapter, monkeypatch, answers_after=1)
+    assert len(pings) == 1 and waits == []
+
+
+def test_offline_mode_stops_the_pings_and_leaving_it_asks_the_server(
+    adapter: SubsonicAdapter, monkeypatch
+):
+    started: List[int] = []
+    monkeypatch.setattr(adapter, "_exponential_backoff", started.append)
+    process = adapter._ping_process = Mock()
+
+    adapter.on_offline_mode_change(False)  # was not offline: nothing to do
+    assert started == [] and adapter._ping_process is process
+
+    adapter.on_offline_mode_change(True)
+    process.terminate.assert_called_once()
+    assert adapter._ping_process is None and started == []
+
+    adapter.on_offline_mode_change(False)
+    assert started == [5]
 
 
 def test_get_playlists(adapter: SubsonicAdapter):
@@ -771,3 +832,87 @@ def test_set_album_starred_uses_album_id(adapter: SubsonicAdapter):
     adapter.set_album_starred("al-1", True)
     adapter.set_album_starred("al-1", False)
     assert calls == [("star.view", {"albumId": "al-1"}), ("unstar.view", {"albumId": "al-1"})]
+
+
+def _response(**content: Any) -> str:
+    return json.dumps({"subsonic-response": {"status": "ok", "version": "1.15.0", **content}})
+
+
+def _lyrics_song() -> SimpleNamespace:
+    return SimpleNamespace(id="tr-1", title="Title", artist=SimpleNamespace(name="Artist"))
+
+
+def test_song_lyrics_prefer_the_synced_version_of_an_opensubsonic_server(adapter: SubsonicAdapter):
+    plain = {"synced": False, "line": [{"value": "plain"}]}
+    synced = {
+        "synced": True,
+        "offset": 500,
+        "line": [{"start": 1500, "value": " one "}, {"start": 4000, "value": ""}],
+    }
+    adapter._set_mock_data(
+        iter(
+            [
+                _response(openSubsonicExtensions=[{"name": "songLyrics", "versions": [1]}]),
+                _response(lyricsList={"structuredLyrics": [plain, synced]}),
+                # The extensions are only asked for once.
+                _response(lyricsList={"structuredLyrics": [plain]}),
+            ]
+        )
+    )
+    lyrics = adapter.get_song_lyrics(_lyrics_song())
+    assert lyrics and lyrics.synced
+    # A positive offset makes the lines appear sooner.
+    assert [(line.text, line.start) for line in lyrics.lines] == [
+        ("one", timedelta(seconds=1)),
+        ("", timedelta(seconds=3.5)),
+    ]
+
+    lyrics = adapter.get_song_lyrics(_lyrics_song())
+    assert lyrics and not lyrics.synced
+    assert [(line.text, line.start) for line in lyrics.lines] == [("plain", None)]
+
+
+def test_song_lyrics_fall_back_when_the_server_fails_for_the_song(adapter: SubsonicAdapter):
+    error = json.dumps(
+        {
+            "subsonic-response": {
+                "status": "failed",
+                "version": "1.15.0",
+                "error": {"code": 70, "message": "couldn't find a track with that id"},
+            }
+        }
+    )
+    adapter._set_mock_data(
+        iter(
+            [
+                _response(openSubsonicExtensions=[{"name": "songLyrics", "versions": [1]}]),
+                error,
+                _response(lyrics={"value": "by title"}),
+            ]
+        )
+    )
+    lyrics = adapter.get_song_lyrics(_lyrics_song())
+    assert lyrics and [line.text for line in lyrics.lines] == ["by title"]
+
+    # Some servers also answer the lookup by title with an error when it finds nothing.
+    adapter._set_mock_data(iter([error, error]))
+    assert adapter.get_song_lyrics(_lyrics_song()) is None
+
+
+def test_song_lyrics_fall_back_to_the_lookup_by_artist_and_title(adapter: SubsonicAdapter):
+    error = json.dumps(
+        {"subsonic-response": {"status": "failed", "error": {"code": 0, "message": "no"}}}
+    )
+    adapter._set_mock_data(
+        iter(
+            [
+                error,  # not an OpenSubsonic server
+                _response(lyrics={"artist": "Artist", "title": "Title", "value": "one\ntwo\n"}),
+                _response(lyrics={}),
+            ]
+        )
+    )
+    lyrics = adapter.get_song_lyrics(_lyrics_song())
+    assert lyrics and not lyrics.synced
+    assert [line.text for line in lyrics.lines] == ["one", "two"]
+    assert adapter.get_song_lyrics(_lyrics_song()) is None

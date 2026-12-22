@@ -193,6 +193,23 @@ class PlayerManager:
         if current_player := self._get_current_player():
             current_player.set_muted(muted)
 
+    # Visualizer
+    @property
+    def supports_visualizer(self) -> bool:
+        """Whether the device which is playing can tell the levels of what it plays."""
+        if current_player := self._get_current_player():
+            return current_player.supports_visualizer
+        return False
+
+    def set_visualizer_enabled(self, enabled: bool, detailed: bool = False):
+        for player in self.players.values():
+            player.set_visualizer_enabled(enabled, detailed)
+
+    def get_visualizer_levels(self) -> Optional[List[float]]:
+        if current_player := self._get_current_player():
+            return current_player.get_visualizer_levels()
+        return None
+
     def play_media(self, uri: str, progress: timedelta, song: Song):
         current_player = self._get_current_player()
         if not current_player:

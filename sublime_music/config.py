@@ -174,6 +174,53 @@ class AppConfiguration(DataClassJsonMixin):
     song_library_sync_page_size: int = 100
     song_library_sync_parallel_requests: int = 4
 
+    # Now Playing: whether the visualizer is shown, and which one (a key of
+    # sublime_music.ui.visualizer.VISUALIZER_TYPES).
+    visualizer_enabled: bool = False
+    visualizer_type: str = "bars"
+    # How strongly the visualizers react to the music (percent), whether the Cover Ring
+    # turns, and whether the ones behind the view use other colours than the theme's.
+    visualizer_sensitivity: int = 100
+    visualizer_ring_rotates: bool = True
+    visualizer_ring_split: bool = False
+    visualizer_ring_mirrored: bool = True
+    # How many bands the Cover Ring shows, in percent of the ones which are measured.
+    visualizer_ring_density: int = 100
+    # The Cover Ring: how it is drawn (a key of sublime_music.ui.scenes.RING_STYLES),
+    # and how far down the cover is moved while it is shown, so that the top of the
+    # ring fits (percent of the room there is).
+    visualizer_ring_style: str = "rays"
+    visualizer_ring_cover_shift: int = 0
+    visualizer_colorful: bool = True
+    # The visualizers which take noticeably more processor time: more kinds can be
+    # chosen (along the bottom edge of the view, and scenes behind all of it), and the
+    # cover can move with the music (a key of sublime_music.ui.visualizer.COVER_EFFECTS).
+    visualizer_heavy_enabled: bool = False
+    # The cover moving: whether it does, how, how far it bounces and how readily it
+    # shakes (percent, 0 = not at all).
+    visualizer_cover_enabled: bool = False
+    visualizer_cover_effect: str = "pulse"
+    visualizer_cover_bounciness: int = 100
+    visualizer_cover_shakiness: int = 100
+    # Now Playing: the size of the lyrics (a key of sublime_music.ui.now_playing.
+    # LYRICS_SIZES), whether the line being sung grows, and whether lyrics without times
+    # scroll along with the song's progress.
+    now_playing_lyrics_size: str = "normal"
+    now_playing_lyrics_zoom: bool = True
+    now_playing_lyrics_follow: bool = True
+    # Whether a song without lyrics is shown alone in the middle of the lyrics page.
+    now_playing_center_without_lyrics: bool = True
+    # Now Playing: what is told about the song under its title.
+    # Now Playing: the size of the cover and of the text about the song (percent of
+    # what the size of the window makes them).
+    now_playing_cover_size: int = 100
+    now_playing_text_size: int = 100
+    now_playing_show_artist: bool = True
+    now_playing_show_album: bool = True
+    now_playing_show_year: bool = True
+    now_playing_show_format: bool = True
+    now_playing_show_bit_rate: bool = True
+
     # Chromecast support. Off means no device discovery, no LAN file server and no
     # device button at all.
     chromecast_enabled: bool = True

@@ -45,7 +45,17 @@ from .adapter_base import (
     SongCacheStatus,
     SongQuery,
 )
-from .api_objects import Album, Artist, Directory, Genre, Playlist, PlayQueue, SearchResult, Song
+from .api_objects import (
+    Album,
+    Artist,
+    Directory,
+    Genre,
+    Lyrics,
+    Playlist,
+    PlayQueue,
+    SearchResult,
+    Song,
+)
 from .filesystem import FilesystemAdapter
 from .subsonic import SubsonicAdapter
 
@@ -444,6 +454,7 @@ class AdapterManager:
             AdapterManager.is_shutting_down = False
 
         AdapterManager._missing_cover_art_ids = set()
+        AdapterManager._lyrics = {}
 
         AdapterManager._offline_mode = config.offline_mode
 
@@ -1594,6 +1605,38 @@ class AdapterManager:
         if not AdapterManager._instance or not AdapterManager._instance.caching_adapter:
             return None
         return AdapterManager._instance.caching_adapter.song_library_last_synced()
+
+    # Lyrics are kept for the session only: the last songs', so that going back and
+    # forth between them (or reopening the view) doesn't ask the server again.
+    _LYRICS_KEPT = 50
+    _lyrics: Dict[str, Optional[Lyrics]] = {}
+
+    @staticmethod
+    def can_get_song_lyrics() -> bool:
+        return AdapterManager._ground_truth_can_do("get_song_lyrics")
+
+    @staticmethod
+    def get_song_lyrics(song: Song) -> Result[Optional[Lyrics]]:
+        """
+        The lyrics of the song, or ``None`` if it has none. Fails with a
+        :class:`CacheMissError` in offline mode, unless they were loaded before.
+        """
+        lyrics_cache = AdapterManager._lyrics
+
+        def get_lyrics() -> Optional[Lyrics]:
+            if song.id in lyrics_cache:
+                return lyrics_cache[song.id]
+            assert AdapterManager._instance
+            ground_truth_adapter = AdapterManager._instance.ground_truth_adapter
+            if AdapterManager._offline_mode and ground_truth_adapter.is_networked:
+                raise CacheMissError()
+            lyrics = ground_truth_adapter.get_song_lyrics(song)
+            lyrics_cache[song.id] = lyrics
+            while len(lyrics_cache) > AdapterManager._LYRICS_KEPT:
+                lyrics_cache.pop(next(iter(lyrics_cache)), None)
+            return lyrics
+
+        return Result(get_lyrics)
 
     @staticmethod
     def scrobble_song(song: Song) -> Result[None]:
