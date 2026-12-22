@@ -1210,3 +1210,112 @@ def test_cover_can_pulse_with_the_volume_instead_of_the_bass():
     # Loud all over, both are at their most (and shake).
     assert intensity("pulse", [1.0] * 16) == intensity("volume", [1.0] * 16) == 1.0
     assert list(visualizers.COVER_EFFECTS) == ["pulse", "volume", "beat"]
+
+
+def test_the_kind_of_visualizer_is_chosen_in_a_popover(panel):
+    source = _Levels()
+    panel.set_visualizer_source(source)
+    _show(panel)
+    panel.update(_settings(visualizer_enabled=True, visualizer_heavy_enabled=True))
+    chooser = panel.visualizer_type
+    assert isinstance(chooser, Gtk.MenuButton) and chooser.get_popover() is chooser.popover
+    assert chooser._label.get_text() == "Bars"
+    rows = chooser._list.get_children()
+    assert [row.choice for row in rows] == [id_ for _, id_ in chooser.get_model()]
+    assert [row.check.get_opacity() for row in rows[:2]] == [1.0, 0.0]
+
+    changes = Mock()
+    panel.connect("settings-changed", changes)
+    chooser.popover.popup()
+    aurora = next(row for row in rows if row.choice == "aurora")
+    chooser._list.emit("row-activated", aurora)
+    changes.assert_called_once_with(panel, {"visualizer_type": "aurora"})
+    assert chooser.get_active_id() == "aurora" and chooser._label.get_text() == "Aurora"
+    assert aurora.check.get_opacity() == 1.0 and rows[0].check.get_opacity() == 0.0
+    assert panel.scene.enabled
+
+    # Choosing what is chosen, or what is not there, changes nothing.
+    changes.reset_mock()
+    chooser._list.emit("row-activated", aurora)
+    assert not chooser.set_active_id("no such")
+    changes.assert_not_called()
+    assert chooser.get_active_id() == "aurora"
+
+
+def test_ripples_make_a_ring_for_every_hit_of_a_fast_burst():
+    from sublime_music.ui import scenes
+
+    cover = (200.0, 150.0, 100.0)
+    quiet, hit = [0.1] * 16, [1.0] * 3 + [0.1] * 13
+
+    def rings(hits_per_second, canvas_smoothing):
+        """Two seconds of hits, each one frame long, drawn at 60 frames a second."""
+        ripples = scenes.Ripples(seed=1)
+        shown = list(quiet)
+        every = round(60 / hits_per_second)
+        made = 0
+        for frame in range(120):
+            heard = hit if frame % every == 1 else quiet  # (the first one is quiet)
+            # What the canvas gives a scene: up fast, down slowly.
+            shown = [
+                level + (wanted - level) * 0.5 if wanted > level else max(wanted, level - 0.03)
+                for level, wanted in zip(shown, heard)
+            ]
+            ripples.heard = heard if not canvas_smoothing else None
+            before = len(ripples.rings)
+            ripples.advance(shown, 1 / 60, 400, 300, cover)
+            made += len(ripples.rings) > before
+        return made
+
+    # Twelve hits a second (sixteenth notes at 180 bpm): a ring for every one of them.
+    assert rings(12, canvas_smoothing=False) == 24
+    assert rings(4, canvas_smoothing=False) == 8
+    # (From the evened out levels, which is what it went by before, most are missed.)
+    assert rings(12, canvas_smoothing=True) < 12
+    # Bass which stays loud is one hit, not many.
+    ripples = scenes.Ripples(seed=1)
+    ripples.heard = quiet
+    ripples.advance(quiet, 1 / 60, 400, 300, cover)
+    for _ in range(120):
+        ripples.heard = hit
+        ripples.advance(hit, 1 / 60, 400, 300, cover)
+    assert len(ripples.rings) == 1
+
+
+@pytest.mark.parametrize(
+    "screen_hz, limit, expected",
+    [(60, 60, 60), (60, 30, 30), (144, 60, 60), (144, 360, 144), (60, 24, 24), (240, 100, 100)],
+)
+def test_visualizers_move_no_more_often_than_the_frame_limit(screen_hz, limit, expected):
+    feed = visualizers.LevelsFeed()
+    feed.fps = limit
+    frames = visualizers.FrameLimit(feed)
+    # Ten seconds of frames which, as they do, come a little early or late.
+    taken = sum(
+        frames.take(int(frame * 1e6 / screen_hz + (137 * frame) % 400 - 200))
+        for frame in range(screen_hz * 10)
+    )
+    assert taken / 10 == pytest.approx(expected, rel=0.04)
+
+
+def test_the_frame_limit_is_a_setting_for_the_visualizers_and_the_cover(panel):
+    source = _Levels()
+    panel.set_visualizer_source(source)
+    _show(panel)
+    assert panel.levels.fps == 60
+    heavy = dict(
+        visualizer_enabled=True, visualizer_heavy_enabled=True, visualizer_cover_enabled=True
+    )
+    panel.update(_settings(visualizer_fps=10, **heavy))
+    assert panel.levels.fps == 10
+    steps, moves = [], []
+    step, advance = panel.visualizer._step, panel.cover.motion.advance
+    panel.visualizer._step = lambda *args: steps.append(1) or step(*args)
+    panel.cover.motion.advance = lambda *args: moves.append(1) or advance(*args)
+    _settle(1000)
+    assert 5 <= len(steps) <= 12 and 5 <= len(moves) <= 12
+
+    panel.update(_settings(visualizer_fps=100000, **heavy))
+    assert panel.levels.fps == 360
+    panel.update(_settings(visualizer_fps="x", **heavy))
+    assert panel.levels.fps == 60

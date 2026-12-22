@@ -475,6 +475,12 @@ entry.invalid {
 }
 
 /* The scenes of the visualizer are drawn behind the lyrics. */
+/* The play queue lets the scenes behind the view show through, like the lyrics do.
+   (A selected song and the playing one keep their colour.) */
+#now-playing treeview.view:not(:selected) {
+  background-color: transparent;
+}
+
 #now-playing scrolledwindow,
 #now-playing viewport {
   background: transparent;
@@ -501,4 +507,18 @@ entry.invalid {
 #now-playing-lyrics.synced .lyrics-line.pointed,
 #now-playing-lyrics.synced .lyrics-line.current {
   opacity: 1;
+}
+
+/* The list of a ChoiceButton (the kinds of visualizer in the Now Playing view). */
+#choice-popover {
+  padding: 4px;
+}
+
+#choice-list {
+  background-color: transparent;
+}
+
+#choice-list row {
+  padding: 6px 10px;
+  border-radius: 4px;
 }

@@ -20,6 +20,9 @@ from .scenes import DEFAULT_RING_STYLE, RING_STYLES, options as scene_options
 from .visualizer import (
     COVER_EFFECTS,
     DEFAULT_COVER_EFFECT,
+    DEFAULT_FPS,
+    MAX_FPS,
+    FrameLimit,
     DEFAULT_VISUALIZER_TYPE,
     CoverMotion,
     LevelsFeed,
@@ -226,6 +229,92 @@ class Backed(Gtk.Overlay):
         return self.content.get_preferred_width_for_height(height)
 
 
+class ChoiceButton(Gtk.MenuButton):
+    """
+    A button which says what is chosen, and opens a popover with a list to choose from
+    (like the ones of the play queue and the downloads: it stays inside the window,
+    which the list of a drop down does not). Used like a Gtk.ComboBoxText.
+    """
+
+    __gsignals__ = {"changed": (GObject.SignalFlags.RUN_FIRST, GObject.TYPE_NONE, ())}
+
+    MAX_LIST_HEIGHT = 420
+
+    def __init__(self, **kwargs):
+        Gtk.MenuButton.__init__(self, **kwargs)
+        self._choices: List[Tuple[str, str]] = []  # (id, label)
+        self._active: Optional[str] = None
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._label = Gtk.Label(xalign=0)
+        box.pack_start(self._label, True, True, 0)
+        box.pack_end(
+            Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.BUTTON), False, False, 0
+        )
+        box.show_all()
+        self.add(box)
+
+        self._list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, name="choice-list")
+        self._list.connect("row-activated", self._on_row_activated)
+        scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            propagate_natural_width=True,
+            max_content_height=self.MAX_LIST_HEIGHT,
+        )
+        scroll.add(self._list)
+        scroll.show_all()
+        self.popover = Gtk.Popover(name="choice-popover")
+        self.popover.add(scroll)
+        self.set_popover(self.popover)
+
+    def append(self, id_: str, label: str):
+        self._choices.append((id_, label))
+        row = Gtk.ListBoxRow()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.pack_start(Gtk.Label(label=label, xalign=0), True, True, 0)
+        check = Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU)
+        check.set_opacity(0.0)
+        box.pack_end(check, False, False, 0)
+        row.add(box)
+        row.choice, row.check = id_, check
+        row.show_all()
+        self._list.add(row)
+        # The button is as wide as its longest choice: it does not change its size with
+        # what is chosen.
+        self._label.set_width_chars(max(len(label) for _, label in self._choices))
+
+    def remove_all(self):
+        self._choices = []
+        self._active = None
+        self._label.set_text("")
+        for row in self._list.get_children():
+            self._list.remove(row)
+
+    def get_model(self) -> List[Tuple[str, str]]:
+        """The choices, as (label, id) (the columns of a Gtk.ComboBoxText's model)."""
+        return [(label, id_) for id_, label in self._choices]
+
+    def get_active_id(self) -> Optional[str]:
+        return self._active
+
+    def set_active_id(self, id_: Optional[str]) -> bool:
+        labels = dict(self._choices)
+        if id_ not in labels:
+            return False
+        if id_ != self._active:
+            self._active = id_
+            self._label.set_text(labels[id_])
+            for row in self._list.get_children():
+                row.check.set_opacity(1.0 if row.choice == id_ else 0.0)
+            self.emit("changed")
+        return True
+
+    def _on_row_activated(self, _: Gtk.ListBox, row: Gtk.ListBoxRow):
+        self.popover.popdown()
+        self.set_active_id(row.choice)
+
+
 class SlidingBody(Gtk.Box):
     """
     Two halves side by side, the first of which can slide to the middle (``slide`` from
@@ -383,7 +472,7 @@ class NowPlayingPanel(Gtk.Box):
         )
         self.visualizer_button.connect("toggled", self._on_visualizer_toggled)
         visualizer_box.add(self.visualizer_button)
-        self.visualizer_type = Gtk.ComboBoxText(tooltip_text="The kind of visualizer")
+        self.visualizer_type = ChoiceButton(tooltip_text="The kind of visualizer")
         for kind, label in visualizer_types(heavy=False).items():
             self.visualizer_type.append(kind, label)
         self.visualizer_type.set_active_id(DEFAULT_VISUALIZER_TYPE)
@@ -824,6 +913,11 @@ class NowPlayingPanel(Gtk.Box):
                 self._layout = None
                 self._apply_layout(self._scale or 1.0, self.artwork.image_size or COVER_SIZE, 0, 0)
         self.levels.sensitivity = percent(app_config, "visualizer_sensitivity")
+        try:
+            fps = float(getattr(app_config, "visualizer_fps", DEFAULT_FPS))
+        except (TypeError, ValueError):
+            fps = float(DEFAULT_FPS)
+        self.levels.fps = max(1.0, min(float(MAX_FPS), fps))
         scene_options.ring_rotates = bool(getattr(app_config, "visualizer_ring_rotates", True))
         scene_options.ring_split = bool(getattr(app_config, "visualizer_ring_split", False))
         scene_options.ring_density = max(1.0, percent(app_config, "visualizer_ring_density"))
@@ -1289,6 +1383,7 @@ class MovingCover(Gtk.Box):
         self._feed = feed
         self._tick: Optional[int] = None
         self._last_frame_time: Optional[int] = None
+        self._frames = FrameLimit(feed)
         self._drawn: Tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
         self.connect("map", lambda _: self.update_running())
         self.connect("unmap", lambda _: self.update_running())
@@ -1318,6 +1413,7 @@ class MovingCover(Gtk.Box):
             self.motion = CoverMotion(self.effect, self.bounciness, self.shakiness)
         if run and self._tick is None:
             self._last_frame_time = None
+            self._frames.reset()
             self._tick = self.add_tick_callback(self._on_tick)
         elif not run and self._tick is not None:
             self.remove_tick_callback(self._tick)
@@ -1332,6 +1428,8 @@ class MovingCover(Gtk.Box):
 
     def _on_tick(self, _: Gtk.Widget, frame_clock: Gdk.FrameClock) -> bool:
         now = frame_clock.get_frame_time()
+        if not self._frames.take(now):
+            return True
         elapsed = 0.0 if self._last_frame_time is None else (now - self._last_frame_time) / 1e6
         self._last_frame_time = now
         if (motion := self.motion) is not None:

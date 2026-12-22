@@ -33,6 +33,7 @@ from ..ui.visualizer import (
     COVER_EFFECTS,
     DEFAULT_COVER_EFFECT,
     DEFAULT_VISUALIZER_TYPE,
+    MAX_FPS,
     visualizer_types,
 )
 from ..util import resolve_path
@@ -417,6 +418,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.visualizer_type_combo.set_sensitive(app_config.visualizer_enabled)
         self.visualizer_heavy_switch.set_active(heavy)
         self.visualizer_sensitivity_scale.set_value(app_config.visualizer_sensitivity)
+        self.visualizer_fps_entry.set_value(app_config.visualizer_fps)
         self.visualizer_ring_rotates_switch.set_active(app_config.visualizer_ring_rotates)
         self.visualizer_ring_split_switch.set_active(app_config.visualizer_ring_split)
         self.visualizer_ring_mirrored_switch.set_active(app_config.visualizer_ring_mirrored)
@@ -1220,6 +1222,17 @@ class MainWindow(Gtk.ApplicationWindow):
             "visualizer_sensitivity",
             "How strongly the visualizers react. Raise it for quiet music, lower it "
             "when everything is at the top all the time.",
+        )
+
+        self.visualizer_fps_entry = self._settings_spin_button(
+            visualizer_group,
+            "Frames per Second (at Most)",
+            10,
+            MAX_FPS,
+            5,
+            "visualizer_fps",
+            "How often the visualizers and the moving cover move. Fewer take less "
+            "processor time; more than the screen shows makes no difference.",
         )
 
         heavy_group = now_playing_page.add_group(

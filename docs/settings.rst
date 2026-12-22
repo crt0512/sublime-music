@@ -123,6 +123,10 @@ Show a Visualizer / Kind : (``bool``, default off / Bars | Mirrored Bars | Block
 Sensitivity : (25% to 300%, default 100%)
     How strongly the visualizers react to the music.
 
+Frames per Second (at Most) : (10 to 360, default 60)
+    How often the visualizers and the moving cover move. Fewer take less processor
+    time; more than the screen shows makes no difference.
+
 Enable Resource-Heavy Visualizers : (``bool``, default off)
     Adds the kinds drawn along the bottom edge of the view and the ones drawn behind
     all of it (Cover Ring, Ripples, Aurora, Bubbles, Warp Speed, Confetti), and

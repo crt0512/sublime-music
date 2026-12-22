@@ -88,6 +88,42 @@ def spread(levels: List[float], count: int) -> List[float]:
     return values
 
 
+# How many times a second the visualizers move and are drawn, unless the settings say
+# otherwise, and the most that can be asked for.
+DEFAULT_FPS = 60
+MAX_FPS = 360
+
+
+class FrameLimit:
+    """
+    Tells which of the frames of the screen a visualizer takes, for it to move no more
+    often than its feed's ``fps`` (it cannot move more often than the screen shows).
+    """
+
+    def __init__(self, feed: "LevelsFeed"):
+        self._feed = feed
+        self._due: Optional[float] = None
+
+    def reset(self):
+        self._due = None
+
+    def take(self, now: int) -> bool:
+        """
+        :param now: the time of the frame (microseconds, as the frame clock tells it).
+        """
+        interval = 1e6 / max(1.0, min(float(MAX_FPS), self._feed.fps))
+        if self._due is None or now > self._due + 4 * interval:
+            self._due = now  # the first frame, or the first one after a while
+        # (A frame which is a little early is taken: frames do not come exactly on
+        # time, and waiting for the next one would halve the rate.)
+        if now < self._due - interval * 0.1:
+            return False
+        # From when it was due and not from now, so that the rate is the one asked
+        # for on average, also where it does not divide the rate of the screen.
+        self._due += interval
+        return True
+
+
 class LevelsFeed:
     """
     Where the visualizers get the levels of the music from. It has the source (the
@@ -104,6 +140,8 @@ class LevelsFeed:
         self._measuring: Optional[Tuple[bool, bool]] = None
         # How strongly the visualizers react: what the levels are multiplied by.
         self.sensitivity = 1.0
+        # How many times a second the visualizers move at most (see FrameLimit).
+        self.fps = float(DEFAULT_FPS)
 
     @property
     def has_source(self) -> bool:
@@ -217,6 +255,7 @@ class Visualizer(Gtk.DrawingArea):
         self._feed = feed
         self._tick: Optional[int] = None
         self._last_frame_time: Optional[int] = None
+        self._frames = FrameLimit(feed)
         self._levels: List[float] = []
         self._peaks: List[float] = []
 
@@ -250,6 +289,7 @@ class Visualizer(Gtk.DrawingArea):
         self._feed.want(self, run, detailed=wants_detail(self.kind))
         if run and self._tick is None:
             self._last_frame_time = None
+            self._frames.reset()
             self._tick = self.add_tick_callback(self._on_tick)
         elif not run and self._tick is not None:
             self.remove_tick_callback(self._tick)
@@ -264,6 +304,8 @@ class Visualizer(Gtk.DrawingArea):
     # =========================================================================
     def _on_tick(self, _: Gtk.Widget, frame_clock: Gdk.FrameClock) -> bool:
         now = frame_clock.get_frame_time()  # microseconds
+        if not self._frames.take(now):
+            return True
         elapsed = 0.0 if self._last_frame_time is None else (now - self._last_frame_time) / 1e6
         self._last_frame_time = now
         if self._step(self._feed.levels(), min(elapsed, 0.1)):
@@ -544,6 +586,7 @@ class SceneCanvas(Visualizer):
         if self.scene is None:
             return False
         width, height, cover = self._where()
+        self.scene.heard = target
         self.scene.advance(self._levels, elapsed, width, height, cover)
         return changed or not self.scene.idle
 

@@ -7,7 +7,7 @@ with them. All of them are resource heavy: the whole view is redrawn for every f
 import colorsys
 import math
 import random
-from typing import Dict, List, Tuple, Type
+from typing import Dict, List, Optional, Tuple, Type
 
 import cairo
 from gi.repository import Gdk
@@ -92,9 +92,18 @@ def denser(levels: List[float], density: float) -> List[float]:
 class Rise:
     """Tells when a level jumps up to well above what it was lately (a hit)."""
 
-    def __init__(self, threshold: float = 1.18, refractory: float = 0.18):
+    def __init__(
+        self, threshold: float = 1.18, refractory: float = 0.18, average_seconds: float = 0.8
+    ):
+        """
+        :param refractory: no hit is told this soon (seconds) after another.
+        :param average_seconds: how long "lately" is: what the level was is forgotten
+            within about that long. Short, hits which follow each other fast are told
+            apart; long, only the ones which stand out of the whole passage are.
+        """
         self._threshold = threshold
         self._refractory = refractory
+        self._average_seconds = average_seconds
         self._average = 0.0
         self._last: float = -1.0
         self._since = 1.0
@@ -109,7 +118,7 @@ class Rise:
             and level > self._average + 0.04
             and self._since >= self._refractory
         )
-        self._average += (level - self._average) * min(1.0, elapsed / 0.8)
+        self._average += (level - self._average) * min(1.0, elapsed / self._average_seconds)
         if hit:
             self._since = 0.0
         return hit
@@ -124,6 +133,10 @@ class Scene:
     def __init__(self, seed: int | None = None):
         self.random = random.Random(seed)
         self.time = 0.0
+        # The levels as they are measured (``None``: silence), which the canvas sets
+        # before every advance. The ones given to advance and draw are evened out (up
+        # fast, down slowly), which looks calm but blurs what follows each other fast.
+        self.heard: Optional[List[float]] = None
 
     def advance(self, levels: List[float], elapsed: float, width: int, height: int, cover: Cover):
         """Moves on by ``elapsed`` seconds, with the music at ``levels``."""
@@ -266,10 +279,15 @@ class Ripples(Scene):
     """Rings which spread from the cover whenever the bass hits."""
 
     LIFETIME = 2.2
+    # No more rings than this at a time (far more than any music makes: a ring for
+    # every hit, however fast they follow each other, is the point).
+    MOST_RINGS = 80
 
     def __init__(self, seed: int | None = None):
         super().__init__(seed)
-        self._hits = Rise()
+        # Every hit counts, also in a fast burst of them: only the same hit is not
+        # counted twice (it may rise over two measurements, which are 23 ms apart).
+        self._hits = Rise(refractory=0.04, average_seconds=0.25)
         # Every ring: [age (seconds), how hard the hit was, hue]
         self.rings: List[List[float]] = []
 
@@ -278,8 +296,9 @@ class Ripples(Scene):
         for ring in self.rings:
             ring[0] += elapsed
         self.rings = [ring for ring in self.rings if ring[0] < self.LIFETIME]
-        low = bass(levels)
-        if self._hits.advance(low, elapsed) and len(self.rings) < 12:
+        # From the levels as they are measured: evened out, a burst of hits is one.
+        low = bass(self.heard if self.heard is not None else levels)
+        if self._hits.advance(low, elapsed) and len(self.rings) < self.MOST_RINGS:
             self.rings.append([0.0, low, self.random.random() * 0.2])
 
     @property

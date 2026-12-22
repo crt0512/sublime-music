@@ -47,6 +47,8 @@ v0.15.0
   not), whether it is left open under the cover, where the title of the song is,
   whether its two sides mirror each other, how many bands it shows, whether it is drawn as rays, a wave or dots, how far the cover moves down for the
   top of the ring to fit, and whether the scenes use other colours than the theme's.
+  How many frames a second the visualizers move at most can be set (60 unless
+  changed, up to 360).
   The size of the cover and of the text about the song can be set too, and a button
   at the bottom of the page sets all of it back to the defaults.
 * The play queue in the Now Playing view is the same list as the queue popover's:

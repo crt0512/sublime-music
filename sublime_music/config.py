@@ -181,6 +181,8 @@ class AppConfiguration(DataClassJsonMixin):
     # How strongly the visualizers react to the music (percent), whether the Cover Ring
     # turns, and whether the ones behind the view use other colours than the theme's.
     visualizer_sensitivity: int = 100
+    # How many times a second the visualizers (and the moving cover) move at most.
+    visualizer_fps: int = 60
     visualizer_ring_rotates: bool = True
     visualizer_ring_split: bool = False
     visualizer_ring_mirrored: bool = True
