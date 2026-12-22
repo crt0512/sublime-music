@@ -150,7 +150,9 @@ def test_settings_are_pages_of_groups_with_the_now_playing_settings(
     config.visualizer_type = "edge-wave"  # left from when the heavy ones were enabled
     window.update(config, player_manager)
     refreshes.assert_not_called()  # showing the settings changes none
-    assert kinds() == ["bars", "mirror", "blocks", "wave"]
+    assert kinds() == ["bars", "mirror", "blocks", "wave", "aurora"]
+    # (Aurora is there without the heavy ones, so its colours can be chosen too.)
+    assert window.visualizer_colorful_switch.get_sensitive()
     assert window.visualizer_type_combo.get_active_id() == "bars"
     assert not window.visualizer_cover_effect_combo.get_sensitive()
     assert window.visualizer_cover_effect_combo.get_active_id() == "pulse"
@@ -164,8 +166,8 @@ def test_settings_are_pages_of_groups_with_the_now_playing_settings(
 
     config.visualizer_heavy_enabled = True
     window.update(config, player_manager)
-    assert kinds()[4:7] == ["edge-bars", "edge-wave", "edge-mirror"]
-    assert kinds()[7:] == ["ring", "ripples", "aurora", "bubbles", "warp", "confetti"]
+    assert kinds()[5:8] == ["edge-bars", "edge-wave", "edge-mirror"]
+    assert kinds()[8:] == ["ring", "ripples", "bubbles", "warp", "confetti"]
     assert window.visualizer_type_combo.get_active_id() == "edge-wave"
     assert window.visualizer_cover_effect_combo.get_sensitive()
 

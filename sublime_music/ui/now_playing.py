@@ -10,6 +10,7 @@ from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import bleach
+import cairo
 from gi.repository import Gdk, GLib, GObject, Gtk, Pango
 
 from ..adapters import AdapterManager, CacheMissError, Result, api_objects as API
@@ -229,6 +230,80 @@ class Backed(Gtk.Overlay):
         return self.content.get_preferred_width_for_height(height)
 
 
+class Still(Gtk.Box):
+    """
+    A box of things which rarely look different (buttons, say) on top of something that
+    is redrawn all the time (the scenes of the visualizer). GTK draws everything in an
+    area which is redrawn, so the buttons would be drawn for every frame of the scene,
+    which takes much longer than the scene itself. This keeps a picture of them and
+    shows that, until one of them changes.
+    """
+
+    # After a change, the things are drawn as usual for this long: they may fade from
+    # one look to the other.
+    SETTLE_SECONDS = 0.5
+    # Room around the box for what its children draw outside of it (shadows).
+    PAD = 8
+
+    def __init__(self, **kwargs):
+        Gtk.Box.__init__(self, **kwargs)
+        self._picture: Optional[cairo.Surface] = None
+        self._picture_size: Optional[Tuple[int, int, int]] = None
+        self._live_until = 0.0
+        self._watched: Dict[Gtk.Widget, List[int]] = {}
+        self.connect("map", lambda _: self.touch())
+        self.connect("destroy", self._on_destroy)
+
+    def _on_destroy(self, _: Any):
+        self._watched.clear()
+        self._picture = None
+
+    def touch(self, *_: Any):
+        """Something looks different (or is about to): the picture is of no use."""
+        self._picture = None
+        self._live_until = time.monotonic() + self.SETTLE_SECONDS
+        self._watch(self)
+        self.queue_draw()
+
+    def _watch(self, widget: Gtk.Widget):
+        """Has every widget in the box tell when it changes (new ones too)."""
+        if widget not in self._watched:
+            # Pointer over it, pressed, focused, insensitive...; another theme; another
+            # size; and any property (the text of a label, the icon of an image).
+            self._watched[widget] = [
+                widget.connect(signal, self._on_changed)
+                for signal in ("state-flags-changed", "style-updated", "size-allocate", "notify")
+            ]
+        if isinstance(widget, Gtk.Container):
+            widget.forall(self._watch)
+
+    def _on_changed(self, *_: Any):
+        # (Not while it is drawn: drawing must not ask for more drawing.)
+        if self._picture is not None or time.monotonic() >= self._live_until:
+            self.touch()
+        else:
+            self._live_until = time.monotonic() + self.SETTLE_SECONDS
+
+    def do_draw(self, context: Any) -> bool:
+        window = self.get_window()
+        if window is None or time.monotonic() < self._live_until:
+            return Gtk.Box.do_draw(self, context)
+        width, height = self.get_allocated_width(), self.get_allocated_height()
+        size = (width, height, self.get_scale_factor())
+        picture = self._picture
+        if picture is None or size != self._picture_size:
+            picture = created = window.create_similar_surface(
+                cairo.CONTENT_COLOR_ALPHA, width + 2 * self.PAD, height + 2 * self.PAD
+            )
+            self._picture, self._picture_size = picture, size
+            onto = cairo.Context(created)
+            onto.translate(self.PAD, self.PAD)
+            Gtk.Box.do_draw(self, onto)
+        context.set_source_surface(picture, -self.PAD, -self.PAD)
+        context.paint()
+        return False
+
+
 class ChoiceButton(Gtk.MenuButton):
     """
     A button which says what is chosen, and opens a popover with a list to choose from
@@ -360,6 +435,9 @@ class SlideUpOverlay(Gtk.EventBox):
         self._animation = Animation(self, duration_ms, self._set_position)
         self._overlay = Gtk.Overlay()
         self._overlay.add(content)
+        # The content is not drawn while the panel covers all of it. (GTK draws what is
+        # under something else too, and the panel may be redrawn many times a second.)
+        content.connect("draw", lambda *_: self.covers_content)
         panel.set_no_show_all(True)
         self._overlay.add_overlay(panel)
         self._overlay.connect("get-child-position", self._on_get_child_position)
@@ -372,6 +450,11 @@ class SlideUpOverlay(Gtk.EventBox):
     @property
     def position(self) -> float:
         return self._animation.value
+
+    @property
+    def covers_content(self) -> bool:
+        """Whether nothing of the content can be seen for the panel."""
+        return self.panel_shown and self.position >= 1 and self.panel.get_mapped()
 
     def show_panel(self, show: bool):
         if show == self.panel_shown:
@@ -456,7 +539,8 @@ class NowPlayingPanel(Gtk.Box):
             )
 
         # Top row: leave on the left, lyrics/queue on the right.
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, margin=8)
+        # (Still: the scenes are drawn behind it, many times a second.)
+        top = Still(orientation=Gtk.Orientation.HORIZONTAL, margin=8)
         close_button = IconButton("chevron-down-symbolic", "Back to the library", relief=True)
         close_button.connect("clicked", lambda _: self.emit("close"))
         top.pack_start(close_button, False, False, 0)

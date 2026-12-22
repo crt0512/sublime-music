@@ -1,13 +1,15 @@
 """
 The visualizers which are drawn behind the whole Now Playing view ("scenes"): they take
 the levels of the music (see ``Player.get_visualizer_levels``) and keep things moving
-with them. All of them are resource heavy: the whole view is redrawn for every frame.
+with them. The whole view is redrawn for every frame, which makes them resource heavy,
+but for the ones which get by with few frames (``light``).
 """
 
 import colorsys
 import math
 import random
-from typing import Dict, List, Optional, Tuple, Type
+from functools import lru_cache
+from typing import Callable, Dict, List, Optional, Tuple, Type
 
 import cairo
 from gi.repository import Gdk
@@ -58,9 +60,20 @@ def shifted(color: Gdk.RGBA, hue: float) -> Tuple[float, float, float]:
     >>> shifted(Gdk.RGBA(1, 0, 0, 1), 1 / 3)
     (0.0, 1.0, 0.0)
     """
-    if not options.colorful:
-        hue = 0.0
-    h, lightness, saturation = colorsys.rgb_to_hls(color.red, color.green, color.blue)
+    return _shifted(color.red, color.green, color.blue, hue if options.colorful else 0.0)
+
+
+def tints(color: Gdk.RGBA) -> Callable[[float], Tuple[float, float, float]]:
+    """``shifted`` for many hues of one colour (which is only looked at once)."""
+    red, green, blue, colorful = color.red, color.green, color.blue, options.colorful
+    return lambda hue: _shifted(red, green, blue, hue if colorful else 0.0)
+
+
+# (The scenes ask for the colour of every one of their hundreds of things for every
+# frame, and those keep their hues: working it out anew was a good part of the work.)
+@lru_cache(maxsize=4096)
+def _shifted(red: float, green: float, blue: float, hue: float) -> Tuple[float, float, float]:
+    h, lightness, saturation = colorsys.rgb_to_hls(red, green, blue)
     red, green, blue = colorsys.hls_to_rgb(
         (h + hue) % 1.0, min(0.7, max(0.45, lightness)), max(0.6, saturation)
     )
@@ -129,6 +142,8 @@ class Scene:
 
     # Whether it shows enough of the bands to want more of them measured.
     detailed = False
+    # Whether it takes little enough processor time not to count as resource heavy.
+    light = False
 
     def __init__(self, seed: int | None = None):
         self.random = random.Random(seed)
@@ -251,22 +266,24 @@ class CoverRing(Scene):
             return
 
         context.set_line_width(thickness)
+        tint = tints(accent)
         for angle, outer, index, level in points:
-            red, green, blue = shifted(accent, 0.25 * index / count)
+            red, green, blue = tint(0.25 * index / count)
             context.set_source_rgba(red, green, blue, 0.35 + 0.6 * level)
+            across, down = math.cos(angle), math.sin(angle)
             if options.ring_style == "dots":
                 # Only where each of them reaches to.
                 context.arc(
-                    x + math.cos(angle) * outer,
-                    y + math.sin(angle) * outer,
+                    x + across * outer,
+                    y + down * outer,
                     thickness * (0.5 + 0.5 * level),
                     0,
                     2 * math.pi,
                 )
                 context.fill()
                 continue
-            context.move_to(x + math.cos(angle) * inner, y + math.sin(angle) * inner)
-            context.line_to(x + math.cos(angle) * outer, y + math.sin(angle) * outer)
+            context.move_to(x + across * inner, y + down * inner)
+            context.line_to(x + across * outer, y + down * outer)
             context.stroke()
 
 
@@ -316,9 +333,10 @@ class Ripples(Scene):
     ):
         x, y, size = cover
         reach = math.hypot(width, height)
+        tint = tints(accent)
         for age, strength, hue in self.rings:
             progress = age / self.LIFETIME
-            red, green, blue = shifted(accent, hue)
+            red, green, blue = tint(hue)
             context.set_source_rgba(red, green, blue, (1 - progress) ** 2 * (0.3 + 0.6 * strength))
             context.set_line_width(2 + 10 * strength * (1 - progress))
             context.arc(x, y, size * 0.55 + progress * reach * 0.6, 0, 2 * math.pi)
@@ -331,6 +349,12 @@ class Aurora(Scene):
     # Drawn this much smaller and stretched over the view: soft, and much less work.
     SHRINK = 8
     LIGHTS = 5
+    light = True
+
+    def __init__(self, seed: int | None = None):
+        super().__init__(seed)
+        # The small picture of the lights (kept from one frame to the next).
+        self._surface: Optional[cairo.ImageSurface] = None
 
     @property
     def idle(self) -> bool:
@@ -349,8 +373,17 @@ class Aurora(Scene):
             return
         small_width = max(1, width // self.SHRINK)
         small_height = max(1, height // self.SHRINK)
-        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, small_width, small_height)
+        surface = self._surface
+        if surface is None or (surface.get_width(), surface.get_height()) != (
+            small_width,
+            small_height,
+        ):
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, small_width, small_height)
+            self._surface = surface
         small = cairo.Context(surface)
+        small.set_operator(cairo.OPERATOR_CLEAR)
+        small.paint()
+        small.set_operator(cairo.OPERATOR_OVER)
         per_light = max(1, len(levels) // self.LIGHTS)
         for light in range(self.LIGHTS):
             mine = levels[light * per_light : (light + 1) * per_light] or levels[-1:]
@@ -365,7 +398,15 @@ class Aurora(Scene):
             glow.add_color_stop_rgba(0, red, green, blue, 0.12 + 0.5 * level)
             glow.add_color_stop_rgba(1, red, green, blue, 0)
             small.set_source(glow)
-            small.paint()
+            # (Only where it reaches to: beyond that there is nothing of it.)
+            small.rectangle(
+                math.floor(x - radius),
+                math.floor(y - radius),
+                math.ceil(2 * radius) + 2,
+                math.ceil(2 * radius) + 2,
+            )
+            small.fill()
+        del small
 
         context.save()
         context.scale(width / small_width, height / small_height)
@@ -427,8 +468,9 @@ class Bubbles(Scene):
     ):
         swell = 1 + 0.3 * bass(levels)
         context.set_line_width(1.5)
+        tint = tints(accent)
         for x, y, radius, _, wobble, hue in self.bubbles:
-            red, green, blue = shifted(accent, hue)
+            red, green, blue = tint(hue)
             x += math.sin(self.time * 2 + wobble) * radius * 0.5
             context.arc(x, y, radius * swell, 0, 2 * math.pi)
             context.set_source_rgba(red, green, blue, 0.16)
@@ -490,17 +532,17 @@ class WarpSpeed(Scene):
         x, y, size = cover
         reach = math.hypot(width, height)
         context.set_line_cap(cairo.LINE_CAP_ROUND)
+        tint = tints(accent)
         for angle, distance, speed, hue in self.stars:
             far = distance / reach
             streak = 3 + self.speed * speed * (0.25 + far * 2.2) * 0.05
-            red, green, blue = shifted(accent, hue)
+            red, green, blue = tint(hue)
             context.set_source_rgba(red, green, blue, min(0.95, 0.4 + far * 1.6))
             context.set_line_width(1.5 + far * 4.5)
             start = size * 0.5 + distance
-            context.move_to(
-                x + math.cos(angle) * (start - streak), y + math.sin(angle) * (start - streak)
-            )
-            context.line_to(x + math.cos(angle) * start, y + math.sin(angle) * start)
+            across, down = math.cos(angle), math.sin(angle)
+            context.move_to(x + across * (start - streak), y + down * (start - streak))
+            context.line_to(x + across * start, y + down * start)
             context.stroke()
 
 
@@ -562,8 +604,9 @@ class Confetti(Scene):
         cover: Cover,
         accent: Gdk.RGBA,
     ):
+        tint = tints(accent)
         for x, y, _, _, age, turn, _, hue, size in self.pieces:
-            red, green, blue = shifted(accent, hue)
+            red, green, blue = tint(hue)
             context.set_source_rgba(red, green, blue, min(1.0, (self.LIFETIME - age) * 1.5) * 0.9)
             context.save()
             context.translate(x, y)

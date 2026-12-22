@@ -448,7 +448,6 @@ class MainWindow(Gtk.ApplicationWindow):
             self.visualizer_ring_density_scale,
             self.visualizer_ring_style_combo,
             self.visualizer_ring_cover_shift_scale,
-            self.visualizer_colorful_switch,
             self.visualizer_cover_enabled_switch,
             self.visualizer_cover_effect_combo,
             self.visualizer_cover_bounciness_scale,
@@ -1234,6 +1233,12 @@ class MainWindow(Gtk.ApplicationWindow):
             "How often the visualizers and the moving cover move. Fewer take less "
             "processor time; more than the screen shows makes no difference.",
         )
+        self.visualizer_colorful_switch = self._settings_switch(
+            visualizer_group,
+            "Colourful",
+            "visualizer_colorful",
+            "When off, the visualizers behind the view only use the colour of the theme.",
+        )
 
         heavy_group = now_playing_page.add_group(
             "Resource-Heavy Visualizers",
@@ -1245,8 +1250,8 @@ class MainWindow(Gtk.ApplicationWindow):
             "Enable Resource-Heavy Visualizers",
             "visualizer_heavy_enabled",
             "Adds the kinds drawn along the bottom edge of the view (Edge Spectrum, "
-            "Edge Wave, Edge Mirror) and the ones drawn behind all of it (Cover Ring, "
-            "Ripples, Aurora, Bubbles, Warp Speed, Confetti).",
+            "Edge Wave, Edge Mirror) and more of the ones drawn behind all of it (Cover "
+            "Ring, Ripples, Bubbles, Warp Speed, Confetti).",
         )
         self.visualizer_ring_rotates_switch = self._settings_switch(
             heavy_group,
@@ -1287,12 +1292,6 @@ class MainWindow(Gtk.ApplicationWindow):
             "visualizer_ring_cover_shift",
             "So that the top of the ring fits in the view: how much of the room under "
             "the song is used for it.",
-        )
-        self.visualizer_colorful_switch = self._settings_switch(
-            heavy_group,
-            "Colourful",
-            "visualizer_colorful",
-            "When off, the visualizers behind the view only use the colour of the theme.",
         )
 
         cover_group = now_playing_page.add_group(

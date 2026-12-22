@@ -12,11 +12,13 @@ from gi.repository import Gdk, Gtk
 from .scenes import SCENES, Cover, Scene
 
 # The kinds of visualization (the value of the ``visualizer_type`` setting -> label).
+# The last ones are the scenes (see scenes.py) which take little processor time.
 VISUALIZER_TYPES: Dict[str, str] = {
     "bars": "Bars",
     "mirror": "Mirrored Bars",
     "blocks": "Blocks",
     "wave": "Wave",
+    **{kind: label for kind, (label, scene) in SCENES.items() if scene.light},
 }
 # The ones which take noticeably more processor time. Some are drawn along the bottom
 # edge of the view, as wide as it is, from more bands than the others...
@@ -25,10 +27,10 @@ EDGE_VISUALIZER_TYPES: Dict[str, str] = {
     "edge-wave": "Edge Wave",
     "edge-mirror": "Edge Mirror",
 }
-# ...and the others behind the whole view (see scenes.py).
+# ...and the others are the rest of the scenes, drawn behind the whole view.
 HEAVY_VISUALIZER_TYPES: Dict[str, str] = {
     **EDGE_VISUALIZER_TYPES,
-    **{kind: label for kind, (label, _) in SCENES.items()},
+    **{kind: label for kind, (label, scene) in SCENES.items() if not scene.light},
 }
 DEFAULT_VISUALIZER_TYPE = "bars"
 

@@ -1,3 +1,4 @@
+import math
 from concurrent.futures import Future
 from datetime import timedelta
 from types import SimpleNamespace
@@ -379,7 +380,7 @@ def test_edge_visualizers_need_the_heavy_ones_enabled_and_measure_in_detail(pane
         return [row[1] for row in panel.visualizer_type.get_model()]
 
     panel.update(_settings(visualizer_enabled=True, visualizer_type="edge-wave"))
-    assert kinds() == ["bars", "mirror", "blocks", "wave"]
+    assert kinds() == ["bars", "mirror", "blocks", "wave", "aurora"]
     assert panel.visualizer.kind == "bars" and panel.visualizer.running
     assert not panel.edge_visualizer.get_visible()
     assert source.enabled == [True]
@@ -389,7 +390,7 @@ def test_edge_visualizers_need_the_heavy_ones_enabled_and_measure_in_detail(pane
             visualizer_enabled=True, visualizer_type="edge-wave", visualizer_heavy_enabled=True
         )
     )
-    assert kinds()[4:7] == ["edge-bars", "edge-wave", "edge-mirror"]
+    assert kinds()[5:8] == ["edge-bars", "edge-wave", "edge-mirror"]
     assert panel.visualizer_type.get_active_id() == "edge-wave"
     # The one along the edge takes the place of the one under the song.
     assert panel.edge_visualizer.kind == "edge-wave" and panel.edge_visualizer.running
@@ -1296,6 +1297,146 @@ def test_visualizers_move_no_more_often_than_the_frame_limit(screen_hz, limit, e
         for frame in range(screen_hz * 10)
     )
     assert taken / 10 == pytest.approx(expected, rel=0.04)
+
+
+def test_aurora_is_one_of_the_kinds_for_everyone_and_moves_as_often_as_the_rest(panel):
+    assert "aurora" in visualizers.visualizer_types(heavy=False)
+    assert "ripples" not in visualizers.visualizer_types(heavy=False)
+    assert list(visualizers.visualizer_types(heavy=True))[:5] == [
+        "bars",
+        "mirror",
+        "blocks",
+        "wave",
+        "aurora",
+    ]
+
+    # It is light because the view around it is drawn with less work, not because it
+    # moves less often: only the limit of the settings says how often.
+    panel.set_visualizer_source(_Levels())
+    _show(panel)
+    panel.update(_settings(visualizer_enabled=True, visualizer_type="aurora"))
+    assert panel.scene.kind == "aurora" and panel.scene.running
+    steps = []
+    step = panel.scene._step
+    panel.scene._step = lambda *args: steps.append(1) or step(*args)
+    _settle(1000)
+    assert len(steps) >= 40
+
+
+def test_aurora_looks_the_same_painted_only_where_its_lights_reach():
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 480, 320)
+    context = cairo.Context(surface)
+    levels = [0.2 + 0.05 * band for band in range(16)]
+    scene = scenes.Aurora(seed=1)
+    scene.advance(levels, 2.5, 480, 320, (120.0, 160.0, 100.0))
+    scene.draw(context, levels, 480, 320, (120.0, 160.0, 100.0), Gdk.RGBA(0.2, 0.4, 0.9, 1))
+    drawn = bytes(surface.get_data())
+    small = scene._surface
+    assert (small.get_width(), small.get_height()) == (60, 40)
+
+    # The same lights, each painted over all of the small picture.
+    reference = cairo.ImageSurface(cairo.FORMAT_ARGB32, 60, 40)
+    whole = cairo.Context(reference)
+    for light in range(5):
+        mine = levels[light * 3 : (light + 1) * 3]
+        level = sum(mine) / len(mine)
+        x = 60 * (0.5 + 0.42 * math.sin(2.5 * (0.11 + 0.03 * light) + light * 2.1))
+        y = 40 * (0.5 + 0.38 * math.cos(2.5 * (0.09 + 0.02 * light) + light))
+        red, green, blue = scenes.shifted(Gdk.RGBA(0.2, 0.4, 0.9, 1), light / 5 * 0.6 + 0.025)
+        glow = cairo.RadialGradient(x, y, 0, x, y, 40 * (0.25 + 0.55 * level))
+        glow.add_color_stop_rgba(0, red, green, blue, 0.12 + 0.5 * level)
+        glow.add_color_stop_rgba(1, red, green, blue, 0)
+        whole.set_source(glow)
+        whole.paint()
+    assert bytes(small.get_data()) == bytes(reference.get_data())
+
+    # The small picture is kept for the next frame, and that one starts empty.
+    scene.draw(context, levels, 480, 320, (120.0, 160.0, 100.0), Gdk.RGBA(0.2, 0.4, 0.9, 1))
+    assert scene._surface is small and bytes(small.get_data()) == bytes(reference.get_data())
+    assert any(drawn)
+
+
+def test_the_colours_of_the_scenes_are_worked_out_once():
+    accent = Gdk.RGBA(0.2, 0.4, 0.9, 1)
+    scenes._shifted.cache_clear()
+    tint = scenes.tints(accent)
+    assert tint(0.1) == scenes.shifted(accent, 0.1) == tint(0.1)
+    assert scenes._shifted.cache_info().misses == 1
+    scenes.options.colorful = False
+    try:
+        assert scenes.tints(accent)(0.1) == scenes.shifted(accent, 0.0)
+    finally:
+        scenes.options.colorful = True
+
+
+def test_the_row_of_buttons_is_not_drawn_again_for_every_frame_of_a_scene(panel):
+    panel.set_visualizer_source(_Levels())
+    _show(panel)
+    panel.update(_settings(visualizer_enabled=True, visualizer_type="aurora"))
+    top = panel.visualizer_button.get_parent().get_parent()
+    assert isinstance(top, now_playing.Still)
+    assert panel.visualizer_button in top._watched and panel.visualizer_type in top._watched
+    draws = []
+    panel.visualizer_button.connect("draw", lambda *_: draws.append(1) and False)
+
+    # Once what was shown has settled, a picture of the row is shown: the scene behind
+    # it goes on moving, the buttons are drawn for the picture and then no more.
+    _settle(600)  # (the view finds its size)
+    top._live_until = 0.0
+    _settle(400)
+    assert panel.scene.running and top._picture is not None
+    draws.clear()
+    _settle(400)
+    assert not draws
+
+    # Anything which makes a button look different throws the picture away, and the
+    # row is drawn as usual for a while (it may fade from one look to the other).
+    panel.visualizer_button.set_state_flags(Gtk.StateFlags.PRELIGHT, False)
+    assert top._picture is None
+    _settle(300)
+    assert len(draws) > 3 and top._picture is None
+    top._live_until = 0.0
+    _settle(300)
+    assert top._picture is not None
+
+    # So do another text on one of them, and a button that comes or goes.
+    panel.visualizer_type.set_active_id("wave")
+    assert top._picture is None
+    top._live_until = 0.0
+    panel.cover_motion_button.show()
+    assert top._picture is None and top._live_until > 0
+
+
+def test_the_tabs_are_not_drawn_while_the_view_covers_them():
+    if not Gtk.init_check([])[0]:
+        pytest.skip("GTK needs a display")
+    content, panel = Gtk.Label(label="tabs"), Gtk.Label(label="panel")
+    slider = now_playing.SlideUpOverlay(content, panel, 100)
+    window = Gtk.Window()
+    window.add(slider)
+    window.show_all()
+    _drain_events()
+    draws = []
+    content.connect_after("draw", lambda *_: draws.append(1) and False)
+
+    def redraw():
+        draws.clear()
+        slider.queue_draw()
+        _settle(100)
+        return len(draws)
+
+    try:
+        assert not slider.covers_content and redraw()
+        slider.show_panel(True)
+        assert not slider.covers_content  # on its way up
+        _settle(400)
+        assert slider.covers_content and not redraw()
+        slider.show_panel(False)
+        assert not slider.covers_content and redraw()
+        _settle(400)
+        assert not slider.covers_content and redraw()
+    finally:
+        window.destroy()
 
 
 def test_the_frame_limit_is_a_setting_for_the_visualizers_and_the_cover(panel):

@@ -21,7 +21,8 @@ v0.15.0
 * The cover and the text of the Now Playing view grow with the window.
 * A visualizer in the Now Playing view, under the song: the button next to
   Lyrics / Queue switches it on and off, and the drop down beside it picks bars,
-  mirrored bars, blocks or a wave. It works for playback on this computer (not for
+  mirrored bars, blocks, a wave, or Aurora (soft lights drifting behind the whole
+  view). It works for playback on this computer (not for
   Chromecast or UPnP devices), only measures the music while it is on screen, and
   leaves what is heard as it is, sample for sample.
 * Resource-heavy visualizers, which have to be enabled in the settings as they take
@@ -29,9 +30,9 @@ v0.15.0
 
   * three kinds drawn along the bottom edge of the Now Playing view, as wide as the
     window and from more frequency bands (Edge Spectrum, Edge Wave, Edge Mirror);
-  * six scenes drawn behind the whole view: Cover Ring (the bands as rays around the
-    cover), Ripples (rings spreading from the cover with the bass), Aurora (soft
-    lights drifting through the view), Bubbles, Warp Speed (stars flying out of the
+  * five more scenes drawn behind the whole view: Cover Ring (the bands as rays
+    around the cover), Ripples (rings spreading from the cover with the bass),
+    Bubbles, Warp Speed (stars flying out of the
     cover as fast as the music is loud) and Confetti (a handful with every hit of
     the bass);
   * the cover moving with the music: pulsing with how loud its bass (or all of it)
@@ -49,6 +50,10 @@ v0.15.0
   top of the ring to fit, and whether the scenes use other colours than the theme's.
   How many frames a second the visualizers move at most can be set (60 unless
   changed, up to 360).
+  The visualizers drawn behind the whole view take about half the processor time
+  they did: while the view covers the tabs those are not drawn under it any more,
+  the row of buttons at the top is not drawn anew for every frame, and the colours
+  of a scene are worked out once.
   The size of the cover and of the text about the song can be set too, and a button
   at the bottom of the page sets all of it back to the defaults.
 * The play queue in the Now Playing view is the same list as the queue popover's:

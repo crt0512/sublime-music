@@ -116,8 +116,9 @@ Songs Without Lyrics Move to the Middle : (``bool``, default on)
     On the Lyrics page, the song slides to the middle of the view while it has no
     lyrics, and back to the side when the next one has them.
 
-Show a Visualizer / Kind : (``bool``, default off / Bars | Mirrored Bars | Blocks | Wave)
-    A visualizer of the music under the song. Only for playback on this computer.
+Show a Visualizer / Kind : (``bool``, default off / Bars | Mirrored Bars | Blocks | Wave | Aurora)
+    A visualizer of the music under the song (Aurora: soft lights behind the whole
+    view). Only for playback on this computer.
     Also switched by the button at the top of the Now Playing view.
 
 Sensitivity : (25% to 300%, default 100%)
@@ -127,12 +128,15 @@ Frames per Second (at Most) : (10 to 360, default 60)
     How often the visualizers and the moving cover move. Fewer take less processor
     time; more than the screen shows makes no difference.
 
+Colourful : (``bool``, default on)
+    When off, the visualizers behind the view (Aurora and the resource-heavy scenes)
+    only use the colour of the theme.
+
 Enable Resource-Heavy Visualizers : (``bool``, default off)
-    Adds the kinds drawn along the bottom edge of the view and the ones drawn behind
-    all of it (Cover Ring, Ripples, Aurora, Bubbles, Warp Speed, Confetti), and
-    lets the cover move with the music. These take noticeably more processor time
-    while the Now Playing view is open (about a quarter of a processor core instead
-    of an eighth).
+    Adds the kinds drawn along the bottom edge of the view and more of the ones drawn
+    behind all of it (Cover Ring, Ripples, Bubbles, Warp Speed, Confetti), and
+    lets the cover move with the music. These take more processor time while the
+    Now Playing view is open (up to about twice as much as the others).
 
 The Cover Ring : turns / is open under the cover / is mirrored / bands / drawn as / cover moved down
     How the Cover Ring looks: whether it turns, whether it leaves a gap where the
@@ -140,9 +144,6 @@ The Cover Ring : turns / is open under the cover / is mirrored / bands / drawn a
     shows (the ones beyond those which are measured are filled in between them),
     whether it is drawn as rays, a wave or dots, and how far the cover moves down to
     make room for the top of the ring.
-
-Colourful : (``bool``, default on)
-    When off, the visualizers behind the view only use the colour of the theme.
 
 Moving Cover : (``bool``, default off; Pulse and Shake With the Bass | Pulse and Shake With the Volume | Bounce to the Beat)
     The cover moves with the music: it pulses with how loud the bass (or all of the
