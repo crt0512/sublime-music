@@ -19,7 +19,13 @@ Linux Desktop.
    :align: center
    :target: ./_static/screenshots/play-queue.png
 
-   The Albums tab of Sublime Music with the Play Queue opened. :doc:`More
+   The Albums tab of Sublime Music with the Play Queue opened.
+
+.. figure:: ./_static/screenshots/now-playing-visualizer.png
+   :align: center
+   :target: ./_static/screenshots/now-playing-visualizer.png
+
+   The Now Playing view with synced lyrics and a visualizer. :doc:`More
    Screenshots <./screenshots>`
 
 Features

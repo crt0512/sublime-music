@@ -1,7 +1,7 @@
 Screenshots
 ===========
 
-crt0512's screenshots were taken using Adwaita Dark theme.
+crt0512's screenshots were taken using Adwaita Dark theme or my custom spinoff of Mint-X-Dark
 
 Album Cover Tab
 ---------------
@@ -41,13 +41,49 @@ Play Queue
    :target: ./_static/screenshots/play-queue.png
 
 Song Details
-----------
+------------
 
 .. image:: ./_static/screenshots/song-details.png
    :target: ./_static/screenshots/song-details.png
 
-Play on Chromecasts on the LAN
-------------------------------
+Now Playing: Lyrics
+-------------------
+
+.. image:: ./_static/screenshots/now-playing-lyrics.png
+   :target: ./_static/screenshots/now-playing-lyrics.png
+
+Now Playing: Play Queue
+-----------------------
+
+.. image:: ./_static/screenshots/now-playing-queue.png
+   :target: ./_static/screenshots/now-playing-queue.png
+
+Now Playing: the Song Alone, With the Cover Ring
+------------------------------------------------
+
+.. image:: ./_static/screenshots/now-playing-song.png
+   :target: ./_static/screenshots/now-playing-song.png
+
+Now Playing: Visualizer
+-----------------------
+
+.. image:: ./_static/screenshots/now-playing-visualizer.png
+   :target: ./_static/screenshots/now-playing-visualizer.png
+
+Now Playing: Visualizer Along the Bottom Edge
+---------------------------------------------
+
+.. image:: ./_static/screenshots/now-playing-edge-visualizer.png
+   :target: ./_static/screenshots/now-playing-edge-visualizer.png
+
+Now Playing: Aurora
+-------------------
+
+.. image:: ./_static/screenshots/now-playing-scene.png
+   :target: ./_static/screenshots/now-playing-scene.png
+
+Play on Chromecasts and UPnP / DLNA Devices on the LAN
+------------------------------------------------------
 
 .. image:: ./_static/screenshots/chromecasts.png
    :target: ./_static/screenshots/chromecasts.png
@@ -69,6 +105,12 @@ Settings
 
 .. image:: ./_static/screenshots/settings.png
    :target: ./_static/screenshots/settings.png
+
+Now Playing Settings
+--------------------
+
+.. image:: ./_static/screenshots/settings-now-playing.png
+   :target: ./_static/screenshots/settings-now-playing.png
 
 Offline Mode
 ------------

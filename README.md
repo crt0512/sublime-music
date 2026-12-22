@@ -14,6 +14,10 @@ Sublime Music is a native, GTK3, Subsonic client for the Linux Desktop.
 
 The Albums tab of Sublime Music with the Play Queue opened.
 
+[![The Now Playing view of Sublime Music with synced lyrics and a visualizer.](docs/_static/screenshots/now-playing-visualizer.png)](docs/_static/screenshots/now-playing-visualizer.png)
+
+The Now Playing view with synced lyrics and a visualizer. [More screenshots](docs/screenshots.rst)
+
 ## Features
 
 - Switch between multiple Subsonic API (v1.8.0+) compliant servers.
