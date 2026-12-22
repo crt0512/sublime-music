@@ -104,3 +104,57 @@ def test_unchanged_player_settings_keep_existing_widgets(
     window.update(config, player_manager)
     assert window.player_settings_box.get_children() != children
     assert not window.mpris_raise_switch.get_active()
+
+
+def test_settings_have_their_own_window_opened_from_the_provider_menu(window: main.MainWindow):
+    assert not window.settings_window.get_visible()
+    window._show_settings()
+    assert window.settings_window.get_visible()
+    # Closing only hides it: the window's update keeps setting its controls.
+    window.settings_window.close()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    assert not window.settings_window.get_visible()
+    window.notification_switch.set_active(False)
+    window._show_settings()
+    assert window.settings_window.get_visible()
+
+
+def test_switch_provider_is_hidden_without_another_provider(window: main.MainWindow):
+    # The menu is shown with show_all, which must leave the button alone.
+    window.switch_provider_button.set_visible(False)
+    window.server_connection_popover.show_all()
+    assert not window.switch_provider_button.get_visible()
+    window.switch_provider_button.set_visible(True)
+    window.server_connection_popover.show_all()
+    assert window.switch_provider_button.get_visible()
+
+
+def test_editing_a_provider_can_be_cancelled_without_keeping_changes(window: main.MainWindow):
+    from sublime_music.adapters import ConfigurationStore
+    from sublime_music.adapters.subsonic import SubsonicAdapter
+    from sublime_music.config import ProviderConfiguration
+    from sublime_music.ui.configure_provider import ConfigureProviderDialog
+
+    ConfigurationStore.MOCK = True
+    store = ConfigurationStore(
+        server_address="https://music.example.com", username="me", verify_cert=True
+    )
+    provider = ProviderConfiguration("1", "My Server", SubsonicAdapter, store)
+    dialog = ConfigureProviderDialog(window, provider)
+    try:
+        # Editing starts on the configuration page, where there used to be no way out
+        # but "Change Type".
+        assert dialog.cancel_button.get_visible() and dialog.cancel_button.get_label() == "Cancel"
+        assert dialog.back_button.get_visible() and dialog.back_button.get_label() == "Change Type"
+
+        dialog.name_field.set_text("Renamed")
+        responses = []
+        dialog.connect("response", lambda _, response: responses.append(response))
+        dialog.cancel_button.clicked()
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        assert responses == [Gtk.ResponseType.DELETE_EVENT]
+        assert provider.name == "My Server"
+    finally:
+        dialog.destroy()

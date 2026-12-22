@@ -68,7 +68,12 @@ def _populate(panel, kind, expanded):
         detail.playlist_view_loading_box.hide()
         artwork, size = detail.playlist_artwork, 200 if expanded else 70
         detail.editing_playlist_song_list = True
-        detail.playlist_song_store.append([True, "", "Song " * 50, "Album", "Artist", "3:45", "s"])
+        detail.playlist_song_store.append(
+            [True, "", "Song " * 50, "Album", "Artist", "3:45", "starred-symbolic", "★★★★☆", "s"]
+        )
+        # As with a server which supports stars and ratings: the widest the list gets.
+        detail.star_column.set_visible(True)
+        detail.rating_column.set_visible(True)
         detail.editing_playlist_song_list = False
         if not expanded:
             detail.playlist_name.get_style_context().add_class("collapsed")

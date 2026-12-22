@@ -131,10 +131,6 @@ def _write_atomically(path: Path, data: bytes):
     os.replace(temporary, path)
 
 
-# The most "Play from here" may queue, whatever the setting says.
-MAX_PLAY_FROM_HERE_COUNT = 1024
-
-
 @dataclass
 class AppConfiguration(DataClassJsonMixin):
     version: int = 5
@@ -155,6 +151,9 @@ class AppConfiguration(DataClassJsonMixin):
     # Global Settings
     song_play_notification: bool = True
     mpris_allow_raise: bool = False
+    # Take the keyboard's media keys away from every other player (GNOME, Cinnamon and
+    # MATE only). Off: the keys go to whichever player the desktop picks through MPRIS.
+    grab_media_keys: bool = False
     offline_mode: bool = False
     allow_song_downloads: bool = True
     download_on_stream: bool = True  # also download when streaming a song
@@ -167,12 +166,13 @@ class AppConfiguration(DataClassJsonMixin):
     # than ``queue_replacement_warning_size`` songs.
     confirm_queue_replacement: bool = True
     queue_replacement_warning_size: int = 1
-    # How many songs "Play from here" in the Songs tab queues (the chosen one and the
-    # ones after it in the table); at most MAX_PLAY_FROM_HERE_COUNT.
-    play_from_here_count: int = 128
 
     # Song library: sync it automatically every so many minutes (0 = only by hand).
     song_library_sync_interval_minutes: int = 0
+    # A sync asks the server for this many songs per request (the progress counts up in
+    # these steps), with this many requests at a time.
+    song_library_sync_page_size: int = 100
+    song_library_sync_parallel_requests: int = 4
 
     # Chromecast support. Off means no device discovery, no LAN file server and no
     # device button at all.

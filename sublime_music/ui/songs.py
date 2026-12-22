@@ -20,7 +20,7 @@ from ..adapters import (
     SongQuery,
 )
 from ..adapters.api_objects import Song
-from ..config import MAX_PLAY_FROM_HERE_COUNT, AppConfiguration
+from ..config import AppConfiguration
 from ..ui import util
 from ..ui.common import IconButton, LoadError
 
@@ -109,25 +109,6 @@ STRIPE_ALPHA = 0.06
 # When the app starts on this tab, the library is loaded this long after the window is on
 # screen, so that the window appears and settles first.
 STARTUP_LOAD_DELAY_MS = 500
-# "Play from here" queues the chosen song and the ones after it in the table:
-# ``AppConfiguration.play_from_here_count`` of them, never more than this. The play queue
-# is handled song by song elsewhere in the app (details, cover art, DBus), so queueing a
-# whole library would freeze it.
-MAX_QUEUE_LENGTH = MAX_PLAY_FROM_HERE_COUNT
-
-
-def play_from_range(index: int, count: int, total: int) -> range:
-    """
-    The rows "Play from here" queues: ``count`` rows from ``index``, within the table.
-
-    >>> play_from_range(10, 128, 20)
-    range(10, 20)
-    >>> play_from_range(0, 5000, 3000)
-    range(0, 1024)
-    >>> play_from_range(3, 0, 10)
-    range(3, 4)
-    """
-    return range(index, min(index + max(1, min(count, MAX_QUEUE_LENGTH)), total))
 
 
 def song_row(song: LibrarySong, offline_mode: bool) -> List[Any]:
@@ -252,7 +233,7 @@ class SongsPanel(Gtk.Box):
         self.actionbar.pack_start(self.randomize_button)
 
         self.sync_button = IconButton(
-            "emblem-synchronizing-symbolic", "Sync the song library with the server", relief=True
+            "view-refresh-symbolic", "Sync the song library with the server", relief=True
         )
         self.sync_button.connect("clicked", self.on_sync_clicked)
         self.actionbar.pack_end(self.sync_button)
@@ -387,14 +368,12 @@ class SongsPanel(Gtk.Box):
 
     # Updating
     # =========================================================================
-    # Settings > Play Queue > "Play from Here" (kept from the last update()).
-    play_from_count: int = 128
-
     def update(self, app_config: AppConfiguration, force: bool = False):
         if self.offline_mode != app_config.offline_mode:
             self.tree.get_selection().unselect_all()
         self.offline_mode = app_config.offline_mode
-        self.play_from_count = app_config.play_from_here_count
+        self._sync_page_size = app_config.song_library_sync_page_size
+        self._sync_parallel_requests = app_config.song_library_sync_parallel_requests
         current_song = app_config.state.current_song
         self._set_current_song(current_song.id if current_song else None)
 
@@ -718,24 +697,38 @@ class SongsPanel(Gtk.Box):
     def on_sync_clicked(self, _: Any):
         self.start_sync()
 
-    def start_sync(self):
-        """Syncs the song library, showing progress; no-op if one is already running."""
+    # How a sync asks the server for the songs (see the settings); set by update.
+    _sync_page_size = 100
+    _sync_parallel_requests = 4
+
+    def start_sync(self, app_config: Optional[AppConfiguration] = None):
+        """
+        Syncs the song library, showing progress; no-op if one is already running.
+
+        :param app_config: for a caller which can't know that ``update`` has seen the
+            current settings (the panel is only updated while it is shown).
+        """
+        if app_config:
+            self._sync_page_size = app_config.song_library_sync_page_size
+            self._sync_parallel_requests = app_config.song_library_sync_parallel_requests
         if self._syncing or self.offline_mode or not AdapterManager.can_sync_song_library():
             return
         self._syncing = True
         self._load_token += 1  # abandon a fill in progress; the sync reloads anyway
         self.sync_button.set_sensitive(False)
         self.spinner.start()
-        self.progress_label.set_text("Syncing…")
+        self.progress_label.set_text("Syncing : ")
         for child in self.error_container.get_children():
             self.error_container.remove(child)
 
         def on_progress(done: int, total: Optional[int]):
             GLib.idle_add(self._show_sync_progress, done, total)
 
-        AdapterManager.sync_song_library(on_progress).add_done_callback(
-            lambda result: GLib.idle_add(self._on_sync_done, result)
-        )
+        AdapterManager.sync_song_library(
+            on_progress,
+            page_size=self._sync_page_size,
+            parallel_requests=self._sync_parallel_requests,
+        ).add_done_callback(lambda result: GLib.idle_add(self._on_sync_done, result))
 
     def _show_sync_progress(self, done: int, total: Optional[int]):
         if not self._syncing:
@@ -743,7 +736,7 @@ class SongsPanel(Gtk.Box):
         progress = format(done, ",")
         if total:
             progress += " / " + format(total, ",")
-        self.progress_label.set_text(f"Syncing… {progress}")
+        self.progress_label.set_text(f"Syncing : {progress}")
 
     def _on_sync_done(self, result: Result):
         self._syncing = False
@@ -771,14 +764,29 @@ class SongsPanel(Gtk.Box):
 
     # Playing
     # =========================================================================
-    def play(self, song_ids: List[str]):
-        """Replaces the play queue with the songs and plays the first one."""
-        self.emit("song-clicked", 0, song_ids, {"active_playlist_id": None})
-
     def play_from(self, index: int):
-        """Plays the song at ``index`` followed by the songs after it in the table."""
-        rows = play_from_range(index, self.play_from_count, len(self.store))
-        self.play([self.store[i][SONG_ID] for i in rows])
+        """
+        Plays the song at ``index``, with the whole table as the play queue: the songs
+        after it follow, and the ones before it can be gone back to. However long the
+        table is; the rest of the app copes with a play queue of any length (see
+        ``play_queue_window``). Songs which can't be played offline are left out.
+
+        The queue is always what the table shows now: after sorting or filtering it
+        differently, the next double click queues the new order.
+        """
+        # The IDs in table order, without reading 20,000 rows back out of the model.
+        song_ids = list(self._row_index)
+        if len(song_ids) != len(self.store):
+            song_ids = [row[SONG_ID] for row in self.store]
+        position = index
+        if self.offline_mode:
+            playable = [row[PLAYABLE] or i == index for i, row in enumerate(self.store)]
+            position = sum(playable[:index])
+            song_ids = [song_id for song_id, keep in zip(song_ids, playable) if keep]
+        # If the play queue already is this table (the usual case from the second
+        # double click on), the app just jumps to the song in it; see on_song_clicked.
+        metadata = {"active_playlist_id": None, "jump_if_queued": True}
+        self.emit("song-clicked", position, song_ids, metadata)
 
     # Starring and rating
     # =========================================================================
@@ -870,7 +878,7 @@ class SongsPanel(Gtk.Box):
     def on_song_activated(self, _: Any, path: Gtk.TreePath, col: Any):
         index = path.get_indices()[0]
         if self.store[index][PLAYABLE]:
-            self.play([self.store[index][SONG_ID]])
+            self.play_from(index)
 
     def on_song_button_press(self, tree: Gtk.TreeView, event: Gdk.EventButton) -> bool:
         clicked_path = tree.get_path_at_pos(event.x, event.y)
@@ -890,11 +898,15 @@ class SongsPanel(Gtk.Box):
         if event.button != 3:  # Otherwise only the right click
             return False
 
-        # The menu acts on the checked songs if there are any, else on the selection
-        # (which the right-clicked song becomes a part of if it wasn't already).
-        song_ids = self.checked_song_ids()
+        # The menu acts on the checked songs if the right-clicked song is one of them,
+        # else on the selection if it is part of that, else on that song alone. Never on
+        # songs which the click wasn't on: a checked song further up the table would
+        # otherwise make "Go to album" of any other song go to its album.
+        clicked_index = clicked_path[0].get_indices()[0]
         allow_deselect = False
-        if not song_ids:
+        if self.store[clicked_index][CHECKED]:
+            song_ids = self.checked_song_ids()
+        else:
             store, paths = tree.get_selection().get_selected_rows()
             if clicked_path[0] not in paths:
                 paths = [clicked_path[0]]
@@ -904,13 +916,6 @@ class SongsPanel(Gtk.Box):
         # Used to adjust for the header row.
         bin_coords = tree.convert_tree_to_bin_window_coords(event.x, event.y)
         widget_coords = tree.convert_tree_to_widget_coords(event.x, event.y)
-
-        clicked_index = clicked_path[0].get_indices()[0]
-        rows = play_from_range(clicked_index, self.play_from_count, len(self.store))
-        play_from_here = Gtk.ModelButton(
-            text=f"Play from here ({len(rows)} songs)",
-            sensitive=self.store[clicked_index][PLAYABLE],
-        )
 
         util.show_song_popover(
             song_ids,
@@ -924,7 +929,6 @@ class SongsPanel(Gtk.Box):
             on_remove_downloads_click=(
                 lambda: self.offline_mode and tree.get_selection().unselect_all()
             ),
-            extra_menu_items=[(play_from_here, lambda _: self.play_from(clicked_index))],
         )
 
         # If the click was on a selected row, don't deselect anything.

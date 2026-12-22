@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from random import randint
 from typing import Any, Dict, List, Optional, cast
 
@@ -13,6 +14,27 @@ from .song_list_column import SongListColumn
 from .spinner_image import SpinnerImage
 
 STARRED_ICON = {True: "starred-symbolic", False: "non-starred-symbolic"}
+
+
+@dataclass
+class _LoadedAlbum:
+    """What the song list shows of an album, read from the adapters in one go."""
+
+    starred: bool
+    songs: List[API.Song]
+    status_icons: List[str]
+
+
+def _load_album(album: API.Album) -> _LoadedAlbum:
+    # A cached album's songs, and their download statuses, are database queries: this
+    # runs where the album was loaded, which may be a worker thread (see
+    # AlbumWithSongs.load_in_background).
+    songs = list(album.songs or [])
+    return _LoadedAlbum(
+        starred=album.starred is not None,
+        songs=songs,
+        status_icons=util.get_cached_status_icons([song.id for song in songs]),
+    )
 
 
 class AlbumWithSongs(Gtk.Box):
@@ -36,8 +58,13 @@ class AlbumWithSongs(Gtk.Box):
         show_artist_name: bool = True,
         offline_mode: Optional[bool] = None,
         current_song_id: Optional[str] = None,
+        load_in_background: bool = False,
     ):
         """
+        :param load_in_background: read the songs on a worker thread, and decode the
+            cover art on one. The song list then fills in a moment after the widget is
+            created. For views that show many albums at once, where doing all of that
+            on the GTK thread would freeze the interface.
         :param offline_mode: whether the app is in offline mode. Without it the first
             song list is rendered as if offline (uncached songs unplayable) until
             ``update`` is called with the app config.
@@ -49,6 +76,12 @@ class AlbumWithSongs(Gtk.Box):
         if offline_mode is not None:
             self.offline_mode = offline_mode
         self.current_song_id = current_song_id
+        self.load_in_background = load_in_background
+        # Only the most recent load of the songs may fill the list: loads in the
+        # background can finish out of order, or after the widget is gone.
+        self._songs_load_token = 0
+        self._destroyed = False
+        self.connect("destroy", self._on_destroy)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.artwork = SpinnerImage(
@@ -64,13 +97,19 @@ class AlbumWithSongs(Gtk.Box):
         self.pack_start(box, False, False, 0)
 
         def cover_art_future_done(f: Result):
-            self.artwork.set_from_file(f.result())
+            if self._destroyed:
+                return
+            if self.load_in_background:
+                self.artwork.set_from_file_async(f.result())
+            else:
+                self.artwork.set_from_file(f.result())
             self.artwork.set_loading(False)
 
         cover_art_filename_future = AdapterManager.get_cover_art_uri(
             album.cover_art,
             "file",
-            before_download=lambda: self.artwork.set_loading(True),
+            # Called on the download thread, where GTK must not be touched.
+            before_download=lambda: GLib.idle_add(self._show_artwork_loading),
         )
         cover_art_filename_future.add_done_callback(
             lambda f: GLib.idle_add(cover_art_future_done, f)
@@ -206,7 +245,26 @@ class AlbumWithSongs(Gtk.Box):
 
         self.pack_end(album_details, True, True, 0)
 
-        self.update_album_songs(album.id)
+        self._load_songs()
+
+    def _on_destroy(self, *_: Any):
+        self._destroyed = True
+
+    def _show_artwork_loading(self) -> bool:
+        if not self._destroyed and self.artwork.filename is None:
+            self.artwork.set_loading(True)
+        return False
+
+    def _load_songs(self, app_config: AppConfiguration | None = None, force: bool = False):
+        """(Re)loads the album's songs and shows them, see ``update_album_songs``."""
+        self._songs_load_token += 1
+        self.update_album_songs(
+            self.album.id,
+            app_config=app_config,
+            force=force,
+            order_token=self._songs_load_token,
+            in_background=self.load_in_background,
+        )
 
     # Event Handlers
     # =========================================================================
@@ -253,7 +311,7 @@ class AlbumWithSongs(Gtk.Box):
             allow_deselect = False
 
             def on_download_state_change(song_id: str):
-                GLib.idle_add(lambda: self.update_album_songs(self.album.id))
+                GLib.idle_add(lambda: self._load_songs())
 
             # Use the new selection instead of the old one for calculating what
             # to do the right click on.
@@ -381,7 +439,7 @@ class AlbumWithSongs(Gtk.Box):
             current_song = app_config.state.current_song
             self.current_song_id = current_song.id if current_song else None
 
-        self.update_album_songs(self.album.id, app_config=app_config, force=force)
+        self._load_songs(app_config=app_config, force=force)
 
     def set_loading(self, loading: bool):
         if loading:
@@ -400,16 +458,20 @@ class AlbumWithSongs(Gtk.Box):
         AdapterManager.get_album,
         before_download=lambda self: self.set_loading(True),
         on_failure=lambda self, e: self.set_loading(False),
+        prepare=_load_album,
     )
     def update_album_songs(
         self,
-        album: API.Album,
+        album: _LoadedAlbum,
         app_config: AppConfiguration,
         force: bool = False,
         order_token: int | None = None,
         is_partial: bool = False,
     ):
-        songs = album.songs or []
+        if self._destroyed or order_token != self._songs_load_token:
+            return
+
+        songs = album.songs
         if is_partial:
             if len(self.error_container.get_children()) == 0:
                 load_error = LoadError(
@@ -431,7 +493,7 @@ class AlbumWithSongs(Gtk.Box):
             self.album_songs.hide()
         else:
             self.album_songs.show()
-            for status, song in zip(util.get_cached_status_icons(song_ids), songs):
+            for status, song in zip(album.status_icons, songs):
                 playable = not self.offline_mode or status in (
                     "folder-download-symbolic",
                     "view-pin-symbolic",
@@ -461,7 +523,7 @@ class AlbumWithSongs(Gtk.Box):
         self.star_column.set_visible(AdapterManager.can_set_song_starred())
         self.rating_column.set_visible(AdapterManager.can_get_song_rating())
         if self._pending_album_star is None:
-            self._set_album_starred(album.starred is not None)
+            self._set_album_starred(album.starred)
         self.star_album_btn.set_visible(AdapterManager.can_set_album_starred())
         self.star_album_btn.set_sensitive(not self.offline_mode)
 

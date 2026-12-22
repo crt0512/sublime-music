@@ -700,3 +700,38 @@ def test_batch_export_songs_reports_a_failed_download(
     # Nothing half-done is left anywhere.
     assert list(destination.iterdir()) == []
     assert list(AdapterManager._instance.download_path.iterdir()) == []
+
+
+def _subsonic_response(**content: Any) -> str:
+    return json.dumps({"subsonic-response": {"status": "ok", "version": "1.15.0", **content}})
+
+
+def test_reload_artist_library_asks_for_all_albums_instead_of_every_artist(
+    adapter_manager: AdapterManager,
+):
+    assert AdapterManager._instance
+    artists = [{"id": f"ar-{i}", "name": f"Artist {i}", "albumCount": i} for i in range(3)]
+    albums = [
+        {"id": f"al-{i}", "name": f"Album {i}", "artist": "Artist 2", "artistId": "ar-2"}
+        for i in range(2)
+    ] + [{"id": "al-x", "name": "Album X", "artist": "Artist 1", "artistId": "ar-1"}]
+    responses = [
+        _subsonic_response(
+            artists={"ignoredArticles": "", "index": [{"name": "A", "artist": artists}]}
+        ),
+        _subsonic_response(albumList2={"album": albums}),
+        _subsonic_response(albumList2={}),
+    ]
+    server = cast(SubsonicAdapter, AdapterManager._instance.ground_truth_adapter)
+    server._is_mock = True
+    # Three requests, however many artists there are. (A fourth would raise.)
+    server._set_mock_data(iter(responses))
+
+    AdapterManager.reload_artist_library().result()
+
+    assert [a.id for a in AdapterManager.get_artists().result()] == ["ar-0", "ar-1", "ar-2"]
+    # Each artist is complete in the cache: nothing is asked of the server.
+    for artist_id, album_ids in (("ar-0", []), ("ar-1", ["al-x"]), ("ar-2", ["al-0", "al-1"])):
+        artist = AdapterManager.get_artist(artist_id).result()
+        assert sorted(a.id for a in artist.albums or []) == album_ids
+        assert artist.album_count == len(album_ids)

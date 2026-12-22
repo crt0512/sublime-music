@@ -626,6 +626,13 @@ class Adapter(abc.ABC):
         return False
 
     @property
+    def can_get_artist_info(self) -> bool:
+        """
+        Whether or not the adapter supports :class:`get_artist_info`.
+        """
+        return False
+
+    @property
     def can_get_ignored_articles(self) -> bool:
         """
         Whether or not the adapter supports :class:`get_ignored_articles`.
@@ -854,6 +861,20 @@ class Adapter(abc.ABC):
         """
         raise self._check_can_error("get_artist")
 
+    def get_artist_info(self, artist_id: str) -> Artist:
+        """
+        Get what is known *about* the given artist: the biography, the similar artists,
+        the picture and the links. Servers look these up elsewhere (Last.fm), which can
+        take seconds, so it is separate from :class:`get_artist`, whose albums shouldn't
+        have to wait for it.
+
+        :param artist_id: The ID of the artist to get the info for.
+        :returns: A :class:`sublime_music.adapters.api_objects.Artist` of which only
+            ``similar_artists``, ``biography``, ``music_brainz_id``, ``last_fm_url`` and
+            ``artist_image_url`` (``None`` if there is no picture) are meaningful.
+        """
+        raise self._check_can_error("get_artist_info")
+
     def get_ignored_articles(self) -> Set[str]:
         """
         Get the list of articles to ignore when sorting artists by name.
@@ -966,7 +987,10 @@ class Adapter(abc.ABC):
         return False
 
     def get_all_songs(
-        self, on_progress: Callable[[int, Optional[int]], None] = lambda done, total: None
+        self,
+        on_progress: Callable[[int, Optional[int]], None] = lambda done, total: None,
+        page_size: int = 1000,
+        parallel_requests: int = 1,
     ) -> Sequence[Song]:
         """
         Get every song known to the adapter. For a big library this is a lot of data, so
@@ -975,6 +999,10 @@ class Adapter(abc.ABC):
 
         :param on_progress: called now and then with the number of items retrieved so far
             and the total, if it is known.
+        :param page_size: for adapters which get the songs in pages, how many songs to
+            ask for at a time. Smaller pages report progress more often, but take
+            longer in all.
+        :param parallel_requests: how many of those requests may run at once.
         """
         raise self._check_can_error("get_all_songs")
 
@@ -1016,6 +1044,10 @@ class CachingAdapter(Adapter):
         ALBUM = "album"
         ALBUMS = "albums"
         ARTIST = "artist"
+        ARTIST_INFO = "artist_info"
+        # Every artist of the index, each with all their albums (see
+        # AdapterManager.reload_artist_library).
+        ARTIST_LIBRARY = "artist_library"
         ARTISTS = "artists"
         COVER_ART_FILE = "cover_art_file"
         DIRECTORY = "directory"

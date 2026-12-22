@@ -37,7 +37,8 @@ class ConfigureProviderDialog(Gtk.Dialog):
 
     def __init__(self, parent: Any, provider_config: Optional[ProviderConfiguration]):
         Gtk.Dialog.__init__(self, transient_for=parent, flags=Gtk.DialogFlags.MODAL)
-        self.provider_config = provider_config
+        # A copy: the fields edit it as they change, which cancelling must not keep.
+        self.provider_config = provider_config.clone() if provider_config else None
         self.editing = provider_config is not None
         self.set_default_size(400, 350)
 
@@ -45,9 +46,14 @@ class ConfigureProviderDialog(Gtk.Dialog):
         self.header = Gtk.HeaderBar()
         self.set_title(self.editing, provider_config)
 
-        self.cancel_back_button = Gtk.Button(label="Cancel")
-        self.cancel_back_button.connect("clicked", self._on_cancel_back_clicked)
-        self.header.pack_start(self.cancel_back_button)
+        self.cancel_button = Gtk.Button(label="Cancel")
+        self.cancel_button.connect("clicked", lambda _: self.close())
+        self.header.pack_start(self.cancel_button)
+
+        # Only there while configuring: back to choosing the type of music source.
+        self.back_button = Gtk.Button(label="Back", no_show_all=True)
+        self.back_button.connect("clicked", self._on_back_clicked)
+        self.header.pack_start(self.back_button)
 
         self.next_add_button = Gtk.Button(label="Edit" if self.editing else "Next")
         self.next_add_button.get_style_context().add_class("suggested-action")
@@ -123,15 +129,12 @@ class ConfigureProviderDialog(Gtk.Dialog):
             self._name_is_valid = True
             self._on_next_add_clicked()
 
-    def _on_cancel_back_clicked(self, _):
-        if self.stage == DialogStage.SELECT_ADAPTER:
-            self.close()
-        else:
-            self.stack.set_visible_child_name("select")
-            self.stage = DialogStage.SELECT_ADAPTER
-            self.cancel_back_button.set_label("Cancel")
-            self.next_add_button.set_label("Next")
-            self.next_add_button.set_sensitive(True)
+    def _on_back_clicked(self, _):
+        self.stack.set_visible_child_name("select")
+        self.stage = DialogStage.SELECT_ADAPTER
+        self.back_button.hide()
+        self.next_add_button.set_label("Next")
+        self.next_add_button.set_sensitive(True)
 
     def _on_next_add_clicked(self, *args):
         if self.stage == DialogStage.SELECT_ADAPTER:
@@ -173,7 +176,8 @@ class ConfigureProviderDialog(Gtk.Dialog):
 
             self.stack.set_visible_child_name("configure")
             self.stage = DialogStage.CONFIGURE_ADAPTER
-            self.cancel_back_button.set_label("Change Type" if self.editing else "Back")
+            self.back_button.set_label("Change Type" if self.editing else "Back")
+            self.back_button.show()
             self.next_add_button.set_label("Edit" if self.editing else "Add")
             self.next_add_button.set_sensitive(
                 index == self._current_index and self._adapter_config_is_valid

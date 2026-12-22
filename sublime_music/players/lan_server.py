@@ -35,6 +35,8 @@ from wsgiref.simple_server import ServerHandler, WSGIRequestHandler, WSGIServer
 import bottle
 import requests
 
+from ..child_process import exit_when_parent_dies
+
 
 class TranscodeTarget(NamedTuple):
     mime: str
@@ -275,6 +277,7 @@ class LanFileServer:
         # See the ping worker: the inherited GLib SIGTERM handler would make terminate()
         # a no-op in this forked child.
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        exit_when_parent_dies()
         app = bottle.Bottle()
         assert self._work_dir
         transcoder = _Transcoder(self._work_dir)

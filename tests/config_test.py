@@ -31,6 +31,18 @@ def test_mpris_raise_is_opt_in_and_persisted():
     assert AppConfiguration.from_json(config.to_json()).mpris_allow_raise
 
 
+def test_media_key_grab_is_opt_in_and_persisted():
+    assert not AppConfiguration().grab_media_keys
+    assert not AppConfiguration.from_json("{}").grab_media_keys
+    config = AppConfiguration(grab_media_keys=True)
+    assert AppConfiguration.from_json(config.to_json()).grab_media_keys
+
+
+def test_removed_settings_in_old_config_files_are_ignored():
+    # "Play from here" and its setting are gone; a config file which still has it loads.
+    assert AppConfiguration.from_json('{"play_from_here_count": 64}').version == 8
+
+
 def test_server_property(tmp_path: Path):
     config = AppConfiguration()
     config.cache_location = tmp_path
@@ -145,7 +157,9 @@ def test_new_settings_default_for_old_config_files(tmp_path: Path):
 
     config = AppConfiguration.load_from_file(config_filename)
 
-    assert config.play_from_here_count == 128
+    assert config.grab_media_keys is False
     assert config.confirm_queue_replacement is True
     assert config.queue_replacement_warning_size == 1
     assert config.song_library_sync_interval_minutes == 0
+    assert config.song_library_sync_page_size == 100
+    assert config.song_library_sync_parallel_requests == 4

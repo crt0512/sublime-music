@@ -21,6 +21,7 @@ def controls(monkeypatch):
     # Duplicate IDs must still remove only the currently playing occurrence.
     for song_id in ("duplicate", "other", "duplicate"):
         widget.play_queue_store.append([True, "", song_id, False, song_id])
+    widget.current_play_queue = ("duplicate", "other", "duplicate")
     widget.current_playing_index = 2
     widget.info_song = SimpleNamespace(id="duplicate")
     yield widget
@@ -146,3 +147,138 @@ def test_scrolling_over_scrubber_stops_at_the_ends(controls):
     controls.song_scrubber.emit("scroll-event", _scroll_event(Gdk.ScrollDirection.DOWN))
 
     assert scrubs == [0]
+
+
+@pytest.fixture
+def long_queue(monkeypatch: pytest.MonkeyPatch):
+    manager = player_controls.AdapterManager
+    monkeypatch.setattr(manager, "can_get_song_rating", lambda: False)
+    monkeypatch.setattr(manager, "can_set_song_starred", lambda: False)
+    monkeypatch.setattr(manager, "get_cached_statuses", lambda ids: [None] * len(ids))
+    details = Mock(
+        side_effect=lambda song_id: player_controls.Result(
+            SimpleNamespace(id=song_id, title=song_id, album=None, artist=None, cover_art=None)
+        )
+    )
+    monkeypatch.setattr(manager, "get_song_details", details)
+    monkeypatch.setattr(manager, "get_cover_art_uri", lambda *a, **k: player_controls.Result(""))
+    widget = player_controls.PlayerControls()
+    monkeypatch.setattr(widget, "update_device_list", Mock())
+    monkeypatch.setattr(widget, "update_scrubber", Mock())
+    state = SimpleNamespace(
+        play_queue=tuple(f"s{i}" for i in range(20000)),
+        current_song_index=0,
+        current_song=None,
+        current_device="this device",
+        connecting_to_device=False,
+        song_progress=timedelta(0),
+        song_stream_cache_progress=None,
+        playing=False,
+        repeat_type=player_controls.RepeatType.NO_REPEAT,
+        shuffle_on=False,
+        loading_play_queue=False,
+        is_muted=False,
+        volume=100,
+    )
+    config = SimpleNamespace(
+        state=state, offline_mode=False, chromecast_enabled=False, upnp_enabled=False
+    )
+    yield SimpleNamespace(widget=widget, config=config, state=state, details=details)
+    widget.destroy()
+
+
+def _queue_rows(widget: player_controls.PlayerControls) -> list:
+    return [row[-1] for row in widget.play_queue_store]
+
+
+def _playing_rows(widget: player_controls.PlayerControls) -> list:
+    return [row[-1] for row in widget.play_queue_store if row[3]]
+
+
+def test_long_play_queue_lists_only_a_window_around_the_current_song(long_queue):
+    widget, state = long_queue.widget, long_queue.state
+    widget.update(long_queue.config)
+    assert _queue_rows(widget) == [f"s{i}" for i in range(250)]
+    assert "20,000 songs" in widget.popover_label.get_text()
+    assert "Showing 1–250" in widget.popover_label.get_text()
+    assert long_queue.details.call_count == 250
+
+    # The next song: the same window, only the playing mark moves.
+    state.current_song_index = 1
+    widget.update(long_queue.config)
+    assert _playing_rows(widget) == ["s1"]
+    assert long_queue.details.call_count == 250
+
+    state.current_song_index = 12345
+    widget.update(long_queue.config)
+    assert widget.play_queue_window_start == 12250
+    assert _queue_rows(widget) == [f"s{i}" for i in range(12250, 12500)]
+    assert _playing_rows(widget) == ["s12345"]
+
+
+def test_rows_of_a_long_play_queue_act_on_their_place_in_the_queue(long_queue, popover):
+    widget, state = long_queue.widget, long_queue.state
+    state.current_song_index = 12345
+    widget.update(long_queue.config)
+
+    clicked = Mock()
+    widget.connect("song-clicked", clicked)
+    widget.on_song_activated(None, Gtk.TreePath.new_from_indices([10]), None)
+    _, index, queue, metadata = clicked.call_args.args
+    assert index == 12260 and queue is state.play_queue
+    assert metadata == {"no_reshuffle": True}
+
+    removed = []
+    widget.connect("songs-removed", lambda _, indices: removed.append(indices))
+    path = Gtk.TreePath.new_from_indices([3])
+    tree = Mock()
+    tree.get_path_at_pos.return_value = (path, None, 0, 0)
+    tree.get_selection.return_value.get_selected_rows.return_value = (None, [])
+    widget.on_play_queue_button_press(tree, _event().button)
+    args, kwargs = popover.call_args
+    assert args[0] == ["s12253"]
+    button, callback = kwargs["extra_menu_items"][0]
+    callback(button)
+    assert removed == [[12253]]
+
+
+def test_reordering_the_listed_part_keeps_the_rest_of_a_long_queue(long_queue):
+    widget, state = long_queue.widget, long_queue.state
+    state.current_song_index = 12345
+    widget.update(long_queue.config)
+    changes = []
+    widget.connect("refresh-window", lambda _, updates, force: changes.append(updates))
+
+    # Drag the first listed song to after the second one: a row is inserted, then the
+    # old one deleted.
+    store = widget.play_queue_store
+    store.insert(2, store[0][:])
+    del store[0]
+
+    queue = changes[-1]["play_queue"]
+    assert len(queue) == 20000
+    assert queue[12249:12253] == ("s12249", "s12251", "s12250", "s12252")
+    assert queue[:12250] == state.play_queue[:12250]
+    assert queue[12500:] == state.play_queue[12500:]
+    assert changes[-1]["current_song_index"] == 12345
+
+
+def test_queue_list_scrolls_to_the_playing_song(long_queue, monkeypatch: pytest.MonkeyPatch):
+    widget, state = long_queue.widget, long_queue.state
+    scroll = Mock()
+    monkeypatch.setattr(widget.play_queue_list, "scroll_to_cell", scroll)
+
+    widget.update(long_queue.config)
+    assert widget.scroll_to_playing_button.get_sensitive()
+    state.current_song_index = 12345
+    widget.update(long_queue.config)
+    widget.scroll_to_playing_button.clicked()
+    path = scroll.call_args.args[0]
+    assert path.get_indices() == [12345 - widget.play_queue_window_start]
+
+    state.play_queue, state.current_song_index = (), -1
+    widget.update(long_queue.config)
+    assert not widget.scroll_to_playing_button.get_sensitive()
+    scroll.reset_mock()
+    widget.scroll_to_playing_song()
+    scroll.assert_not_called()

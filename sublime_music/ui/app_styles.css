@@ -52,8 +52,12 @@
     margin-right: 15px;
 }
 
-#main-menu-box {
-  min-width: 230px;
+#settings-box {
+  margin: 10px 12px;
+}
+
+#settings-box separator {
+  margin: 8px 0;
 }
 
 #icon-button-box image {

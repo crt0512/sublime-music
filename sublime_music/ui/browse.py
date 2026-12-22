@@ -92,7 +92,8 @@ class BrowsePanel(Gtk.Overlay):
                 try:
                     directory = AdapterManager.get_directory(
                         current_dir_id,
-                        before_download=self.spinner.show,
+                        # Called on a worker thread: GTK only from the main loop.
+                        before_download=lambda: GLib.idle_add(self.spinner.show),
                     ).result()
                 except CacheMissError as e:
                     directory = cast(API.Directory, e.partial_data)

@@ -1,3 +1,75 @@
+v0.14.5
+========
+
+**Features**
+
+* Double-clicking a song on the Songs tab plays it with everything the table lists as
+  the play queue, so playback simply carries on down the list (and "previous" goes
+  back up it). This replaces "Play from here" and its setting.
+* Double-clicking another song of a table which already is the play queue jumps to
+  that song in the queue instead of replacing the queue (so nothing is asked, and a
+  shuffled queue keeps its order). After sorting or filtering the table differently,
+  the next double click queues the new order.
+* The play queue opens scrolled to the playing song, and has a button which scrolls
+  back to it.
+* Play queues of any length: the queue popover, the MPRIS track list and the queue
+  saved to the server cover the part of a long queue around the current song (the
+  popover says which), so queueing a whole library no longer freezes the app. The
+  whole queue is still played, shuffled and remembered between runs.
+* The refresh button of the Artists tab now reloads the list and every artist's
+  albums, in a handful of requests (the server's list of all albums says whose each
+  one is) rather than one request per artist. That takes seconds for a library of
+  thousands of albums, and afterwards every artist opens from the cache. Clicking the
+  button again stops it.
+* The settings have moved from the gear menu in the header into a window of their
+  own, opened with "Settings..." in the music provider menu. The gear button is gone.
+* "Edit Configuration..." in the music provider menu is now called "Edit Server...".
+  Its dialog has a Cancel button (next to "Change Type"), and cancelling no longer
+  keeps what was typed.
+* "Switch Music Provider" is only offered when there is another provider.
+* The Songs tab's sync button uses the same refresh icon as the other tabs.
+* Syncing the song library asks the server for several pages of songs at a time,
+  which makes it faster, and for 100 songs per page, so that the progress counts up
+  in small steps. Both are settings ("Songs per Request When Syncing", "Parallel
+  Requests When Syncing").
+* Playlists without a picture from the server show a mosaic of the covers of their
+  first songs instead of the placeholder.
+* Playlists show whether each song is starred (click the star to change it) and its
+  rating, if the music server supports them.
+* Taking the keyboard's media keys away from other players (GNOME, Cinnamon, MATE) is
+  now opt-in via "Always Take the Media Keys" in Settings, and off by default. Without
+  it the desktop decides which player gets the keys, through MPRIS.
+
+**Bug Fixes**
+
+* The Artists tab no longer freezes when opening an artist with many albums: the
+  artist, the albums' songs and their download statuses are read on worker threads,
+  covers are decoded off the interface thread, and the album list (like the artist
+  list) is built a few entries at a time. Each album's songs are also read once, not
+  twice.
+* Fixed a crash (or a frozen window) when an artist with many albums was refreshed
+  or opened while covers still had to be downloaded: the "loading" spinner of a cover
+  was switched on from the download thread. The same mistake is fixed for the Browse
+  tab and the search.
+* The app's helper processes (the server ping, the file servers for Chromecast and
+  UPnP devices) now exit when the app crashes or is killed. They used to live on and
+  keep the app's name on the session bus, after which the app would not start again
+  until they were killed.
+* Opening or refreshing an artist no longer waits for the artist's info (biography,
+  similar artists, picture), which the server looks up at Last.fm and can take
+  seconds over. The albums show as soon as the server lists them, and the info is
+  requested, cached and refreshed on its own and fills in when it arrives.
+* Albums which are no longer on the server (for example after it rescanned and gave
+  them new IDs) are removed from the cache when the song library is synced, and when
+  an artist is refreshed. They used to stay listed with their artist and on the Albums
+  tab, as albums which never load.
+* Refreshing an artist no longer greys out the songs of albums built after it.
+* Right-clicking a song on the Songs tab no longer acts on ticked songs elsewhere in
+  the table ("Go to album" went to a ticked song's album). The ticked songs are used
+  when the right-clicked song is one of them.
+* MPRIS clients asking for track metadata no longer make the app read the details of
+  every song in the play queue.
+
 v0.14.4
 ========
 

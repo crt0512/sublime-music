@@ -1,12 +1,22 @@
+import logging
+import threading
+from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
 from random import randint
-from typing import List, Optional, Sequence, Tuple, cast
+from time import monotonic
+from typing import Any, List, Optional, Sequence, Tuple, cast
 
 import bleach
 from gi.repository import Gio, GLib, GObject, Gtk, Pango
 
-from ..adapters import AdapterManager, CacheMissError, SongCacheStatus, api_objects as API
+from ..adapters import (
+    AdapterManager,
+    CacheMissError,
+    Result,
+    SongCacheStatus,
+    api_objects as API,
+)
 from ..config import AppConfiguration
 from ..ui import util
 from ..ui.common import AlbumWithSongs, IconButton, LoadError, SpinnerImage
@@ -95,6 +105,61 @@ class ArtistsPanel(Gtk.Paned):
         self.artist_detail_panel.update(app_config=app_config)
 
 
+RELOAD_ALL_TOOLTIP = "Reload the artists and their albums"
+# How many artists are reloaded between two updates of the progress label.
+RELOAD_ALL_PROGRESS_STEP = 5
+
+# The artist list gets this many rows per turn of the main loop, see ArtistList._fill.
+ARTIST_LIST_CHUNK = 100
+
+
+@dataclass
+class _LoadedArtist:
+    """
+    An artist, with what the detail panel shows of them already read from the adapters:
+    for a cached artist every one of these is a database query, so they are read where
+    the artist was loaded (a worker thread) rather than while building the widgets.
+    """
+
+    artist: API.Artist
+    albums: List[API.Album] = field(default_factory=list)
+    similar_artists: List[API.Artist] = field(default_factory=list)
+    image_url: Optional[str] = None
+
+
+@dataclass
+class _LoadedArtistInfo:
+    """What is known about an artist (see ``AdapterManager.get_artist_info``)."""
+
+    artist_id: Optional[str]
+    biography: Optional[str] = None
+    similar_artists: List[API.Artist] = field(default_factory=list)
+    image_url: Optional[str] = None
+
+
+def _load_artist_info(artist: API.Artist) -> _LoadedArtistInfo:
+    return _LoadedArtistInfo(
+        artist.id,
+        artist.biography,
+        list(artist.similar_artists or [])[:5],
+        artist.artist_image_url,
+    )
+
+
+def _load_artist(artist: API.Artist) -> _LoadedArtist:
+    albums = list(artist.albums or [])
+    for album in albums:
+        # The album widgets show these, and a cached album looks them up when they are
+        # first read (after which it remembers them).
+        _ = (album.cover_art, album.genre)
+    return _LoadedArtist(
+        artist,
+        albums,
+        list(artist.similar_artists or [])[:5],
+        artist.artist_image_url,
+    )
+
+
 class _ArtistModel(GObject.GObject):
     artist_id = GObject.Property(type=str)
     name = GObject.Property(type=str)
@@ -122,12 +187,23 @@ class ArtistList(Gtk.Box):
         self._updating_controls = False
         self._local_controls_update = False
         self._controls_change_token = 0
+        # Filling the list in chunks, see _fill.
+        self._fill_source: Optional[int] = None
+        self._selected_index: Optional[int] = None
+        self.connect("destroy", lambda *_: self._stop_fill())
 
         list_actions = Gtk.ActionBar()
 
-        self.refresh_button = IconButton("view-refresh-symbolic", "Refresh list of artists")
-        self.refresh_button.connect("clicked", lambda *a: self.update(force=True))
+        # Reloads the list and every artist's albums. (There used to be a button for
+        # the list alone, from when reloading everything took a request per artist.)
+        self.refresh_button = IconButton("view-refresh-symbolic", RELOAD_ALL_TOOLTIP)
+        self.refresh_button.connect("clicked", self._on_reload_all_clicked)
         list_actions.pack_end(self.refresh_button)
+        self.reload_all_label = Gtk.Label(name="artist-list-reload-progress")
+        list_actions.pack_end(self.reload_all_label)
+        # Set while every artist is being reloaded; setting it cancels the reload.
+        self._reload_all_cancel: Optional[threading.Event] = None
+        self.connect("destroy", lambda *_: self._cancel_reload_all())
 
         self.add(list_actions)
 
@@ -197,6 +273,56 @@ class ArtistList(Gtk.Box):
 
         self.pack_start(list_scroll_window, True, True, 0)
 
+    # Reload All
+    # =========================================================================
+    def _on_reload_all_clicked(self, *_):
+        if self._reload_all_cancel is not None:
+            self._cancel_reload_all()
+            return
+
+        self._reload_all_cancel = cancel = threading.Event()
+        self.refresh_button.set_icon("process-stop-symbolic")
+        self.refresh_button.set_tooltip_text("Stop reloading the artists")
+        self.reload_all_label.set_text("Reloading ...")
+
+        def progress(done: int, total: int) -> bool:
+            if self._reload_all_cancel is cancel:
+                self.reload_all_label.set_text(f"{done} / {total}")
+            return False
+
+        def finished() -> bool:
+            if self._reload_all_cancel is cancel:
+                self._reload_all_finished()
+            return False
+
+        def on_progress(done: int, total: int):
+            # Only servers which can't list all albums go artist by artist.
+            if done % RELOAD_ALL_PROGRESS_STEP == 0:  # noqa: S001
+                GLib.idle_add(progress, done, total)
+
+        def done(result: Result):
+            try:
+                result.result()
+            except Exception:
+                logging.exception("Could not reload the artists")
+            GLib.idle_add(finished)
+
+        AdapterManager.reload_artist_library(on_progress, cancel.is_set).add_done_callback(done)
+
+    def _cancel_reload_all(self):
+        if self._reload_all_cancel is not None:
+            self._reload_all_cancel.set()
+
+    def _reload_all_finished(self):
+        self._reload_all_cancel = None
+        self.refresh_button.set_icon("view-refresh-symbolic")
+        self.refresh_button.set_tooltip_text(RELOAD_ALL_TOOLTIP)
+        self.reload_all_label.set_text("")
+        offline = self._app_config.offline_mode if self._app_config else False
+        self.refresh_button.set_sensitive(not offline)
+        # Show what was loaded: the list, and the artist that is open.
+        self.emit("refresh-window", {}, False)
+
     _app_config = None
     _shown_artists: List[Tuple[Optional[str], str, int]] = []
 
@@ -214,7 +340,9 @@ class ArtistList(Gtk.Box):
     ):
         if app_config:
             self._app_config = app_config
-            self.refresh_button.set_sensitive(not app_config.offline_mode)
+            # While it reloads, the button is the one that stops it.
+            reloading_all = self._reload_all_cancel is not None
+            self.refresh_button.set_sensitive(not app_config.offline_mode or reloading_all)
             self._updating_controls = True
             try:
                 self.filter_entry.set_text(app_config.state.artist_filter_text)
@@ -258,12 +386,14 @@ class ArtistList(Gtk.Box):
         # Creating (and comparing) a GObject per artist is slow for big libraries, so only
         # do it when what's shown actually changed.
         shown = [(a.id, a.name, a.album_count or 0) for a in artists]
-        if shown != self._shown_artists or len(self.artists_store) != len(shown):
+        if shown != self._shown_artists or (
+            self._fill_source is None and len(self.artists_store) != len(shown)
+        ):
             self._shown_artists = shown
-            util.diff_model_store(self.artists_store, [_ArtistModel(a) for a in artists])
+            self._fill(artists)
 
         selected_id = self._app_config.state.selected_artist_id if self._app_config else None
-        selected_idx = next(
+        self._selected_index = next(
             (
                 i
                 for i, artist in enumerate(artists)
@@ -273,8 +403,46 @@ class ArtistList(Gtk.Box):
         )
         # Filtering only changes the highlight, never navigation or artist details.
         self.list.unselect_all()
-        if selected_idx is not None:
-            self.list.select_row(self.list.get_row_at_index(selected_idx))
+        self._select_row()
+
+    def _select_row(self):
+        index = self._selected_index
+        # Its row may not be there yet, see _fill, which calls this again.
+        if index is not None and index < len(self.artists_store):
+            self.list.select_row(self.list.get_row_at_index(index))
+
+    def _fill(self, artists: List[API.Artist]):
+        """
+        Shows ``artists``. Every row is a widget, and making thousands of them takes long
+        enough to notice: the first rows (more than fit on a screen) are there when this
+        returns, the rest follow in chunks from the main loop.
+        """
+        self._stop_fill()
+        models = [_ArtistModel(a) for a in artists[:ARTIST_LIST_CHUNK]]
+        self.artists_store.splice(0, len(self.artists_store), models)
+        if len(artists) <= ARTIST_LIST_CHUNK:
+            return
+
+        position = ARTIST_LIST_CHUNK
+
+        def add_chunk() -> bool:
+            nonlocal position
+            chunk = artists[position : position + ARTIST_LIST_CHUNK]
+            self.artists_store.splice(position, 0, [_ArtistModel(a) for a in chunk])
+            position += ARTIST_LIST_CHUNK
+            if self.list.get_selected_row() is None:
+                self._select_row()
+            if position < len(artists):
+                return True
+            self._fill_source = None
+            return False
+
+        self._fill_source = GLib.idle_add(add_chunk)
+
+    def _stop_fill(self):
+        if self._fill_source is not None:
+            GLib.source_remove(self._fill_source)
+            self._fill_source = None
 
     def _on_controls_changed(self, _):
         if self._updating_controls:
@@ -320,6 +488,9 @@ class ArtistDetailPanel(Gtk.Box):
     }
 
     update_order_token = 0
+    # The artist info that is shown, and the (picture, update) the artwork was set for.
+    _info: Optional[_LoadedArtistInfo] = None
+    _artwork_shown: Tuple[Optional[str], Any] = (None, None)
     artist_details_expanded = False
 
     def __init__(self, *args, **kwargs):
@@ -452,6 +623,7 @@ class ArtistDetailPanel(Gtk.Box):
                 app_config.state.selected_artist_id,
                 app_config=app_config,
                 order_token=self.update_order_token,
+                in_background=True,
             )
             self.refresh_button.set_sensitive(not self.offline_mode)
             self.download_all_button.set_sensitive(not self.offline_mode)
@@ -460,10 +632,11 @@ class ArtistDetailPanel(Gtk.Box):
         AdapterManager.get_artist,
         before_download=lambda self: self.set_all_loading(True),
         on_failure=lambda self, e: self.set_all_loading(False),
+        prepare=_load_artist,
     )
     def update_artist_view(
         self,
-        artist: API.Artist,
+        loaded: _LoadedArtist,
         app_config: AppConfiguration,
         force: bool = False,
         order_token: int | None = None,
@@ -471,6 +644,16 @@ class ArtistDetailPanel(Gtk.Box):
     ):
         if order_token != self.update_order_token:
             return
+        artist = loaded.artist
+        if self._info and self._info.artist_id == artist.id:
+            # The info which was loaded for this artist. The artist as the server
+            # sends them has none, and must not blank it on every update.
+            info = self._info
+        else:
+            # What the artist came with: for a cached artist, the info of last time.
+            info = self._info = _LoadedArtistInfo(
+                artist.id, artist.biography, loaded.similar_artists, loaded.image_url
+            )
 
         self.big_info_panel.show_all()
 
@@ -490,31 +673,9 @@ class ArtistDetailPanel(Gtk.Box):
             self.artist_artwork.get_style_context().remove_class("collapsed")
             self.artist_name.get_style_context().remove_class("collapsed")
             self.artist_indicator.set_text("ARTIST")
-            self.artist_stats.set_markup(self.format_stats(artist))
+            self.artist_stats.set_markup(self.format_stats(artist, loaded.albums))
 
-            if artist.biography:
-                self.artist_bio.set_markup(bleach.clean(artist.biography))
-                self.artist_bio.show()
-            else:
-                self.artist_bio.hide()
-
-            if len(artist.similar_artists or []) > 0:
-                self.similar_artists_label.set_markup("<b>Similar Artists:</b> ")
-                for c in self.similar_artists_button_box.get_children():
-                    self.similar_artists_button_box.remove(c)
-
-                for similar_artist in (artist.similar_artists or [])[:5]:
-                    self.similar_artists_button_box.add(
-                        Gtk.LinkButton(
-                            label=similar_artist.name,
-                            name="similar-artist-button",
-                            action_name="app.go-to-artist",
-                            action_target=GLib.Variant("s", similar_artist.id),
-                        )
-                    )
-                self.similar_artists_scrolledwindow.show_all()
-            else:
-                self.similar_artists_scrolledwindow.hide()
+            self._show_artist_info(info)
         else:
             self.artist_artwork.get_style_context().add_class("collapsed")
             self.artist_name.get_style_context().add_class("collapsed")
@@ -525,16 +686,12 @@ class ArtistDetailPanel(Gtk.Box):
 
         self.play_shuffle_buttons.show_all()
 
-        self.update_artist_artwork(
-            artist.artist_image_url,
-            force=force,
-            order_token=order_token,
-        )
+        self._show_artist_artwork(info.image_url or loaded.image_url, force, order_token)
 
         for c in self.error_container.get_children():
             self.error_container.remove(c)
         if is_partial:
-            has_data = len(artist.albums or []) > 0
+            has_data = len(loaded.albums) > 0
             load_error = LoadError(
                 "Artist data",
                 "load artist details",
@@ -549,7 +706,7 @@ class ArtistDetailPanel(Gtk.Box):
             self.error_container.hide()
             self.album_list_scrolledwindow.show()
 
-        self.albums = artist.albums or []
+        self.albums = loaded.albums
 
         # (Dis|En)able the "Play All" and "Shuffle All" buttons. If in offline mode, it
         # depends on whether or not there are any cached songs.
@@ -561,7 +718,63 @@ class ArtistDetailPanel(Gtk.Box):
             self.play_button.set_sensitive(not self.offline_mode)
             self.shuffle_button.set_sensitive(not self.offline_mode)
 
-        self.albums_list.update(artist, app_config, force=force)
+        self.albums_list.update(loaded.albums, app_config, force=force)
+
+        # Only now, and on its own: the server takes up to seconds for the info (it
+        # asks Last.fm), which the albums used to have to wait for.
+        if artist.id and AdapterManager.can_get_artist_info():
+            self.update_artist_info(
+                artist.id, force=force, order_token=order_token, in_background=True
+            )
+
+    def _show_artist_info(self, info: _LoadedArtistInfo):
+        if info.biography:
+            self.artist_bio.set_markup(bleach.clean(info.biography))
+            self.artist_bio.show()
+        else:
+            self.artist_bio.hide()
+
+        if len(info.similar_artists) > 0:
+            self.similar_artists_label.set_markup("<b>Similar Artists:</b> ")
+            for c in self.similar_artists_button_box.get_children():
+                self.similar_artists_button_box.remove(c)
+
+            for similar_artist in info.similar_artists:
+                self.similar_artists_button_box.add(
+                    Gtk.LinkButton(
+                        label=similar_artist.name,
+                        name="similar-artist-button",
+                        action_name="app.go-to-artist",
+                        action_target=GLib.Variant("s", similar_artist.id),
+                    )
+                )
+            self.similar_artists_scrolledwindow.show_all()
+        else:
+            self.similar_artists_scrolledwindow.hide()
+
+    def _show_artist_artwork(self, image_url: Optional[str], force: bool, order_token: Any):
+        if (image_url, order_token) == self._artwork_shown and not force:
+            return
+        self._artwork_shown = (image_url, order_token)
+        self.update_artist_artwork(image_url, force=force, order_token=order_token)
+
+    @util.async_callback(AdapterManager.get_artist_info, prepare=_load_artist_info)
+    def update_artist_info(
+        self,
+        info: _LoadedArtistInfo,
+        app_config: AppConfiguration,
+        force: bool = False,
+        order_token: int | None = None,
+        is_partial: bool = False,
+    ):
+        if order_token != self.update_order_token or info.artist_id != self.artist_id:
+            return
+        shown = self._info
+        self._info = info
+        if self.artist_details_expanded:
+            self._show_artist_info(info)
+        if info.image_url and (shown is None or info.image_url != shown.image_url):
+            self._show_artist_artwork(info.image_url, False, order_token)
 
     def _any_song_downloaded(self) -> bool:
         album_ids = [album.id for album in self.albums if album.id]
@@ -609,6 +822,7 @@ class ArtistDetailPanel(Gtk.Box):
             self.artist_id,
             force=True,
             order_token=self.update_order_token,
+            in_background=True,
         )
 
     def on_download_all_click(self, _):
@@ -618,12 +832,14 @@ class ArtistDetailPanel(Gtk.Box):
                 lambda: self.update_artist_view(
                     self.artist_id,
                     order_token=self.update_order_token,
+                    in_background=True,
                 )
             ),
             on_song_download_complete=lambda _: GLib.idle_add(
                 lambda: self.update_artist_view(
                     self.artist_id,
                     order_token=self.update_order_token,
+                    in_background=True,
                 )
             ),
         )
@@ -667,10 +883,10 @@ class ArtistDetailPanel(Gtk.Box):
     def make_label(self, text: str | None = None, name: str | None = None, **params) -> Gtk.Label:
         return Gtk.Label(label=text, name=name, halign=Gtk.Align.START, xalign=0, **params)
 
-    def format_stats(self, artist: API.Artist) -> str:
-        album_count = artist.album_count or len(artist.albums or [])
+    def format_stats(self, artist: API.Artist, albums: Sequence[API.Album]) -> str:
+        album_count = artist.album_count or len(albums)
         song_count, duration = 0, timedelta(0)
-        for album in artist.albums or []:
+        for album in albums:
             song_count += album.song_count or 0
             duration += album.duration or timedelta(0)
 
@@ -728,21 +944,32 @@ class AlbumsListWithSongs(Gtk.Overlay):
         self.add_overlay(self.spinner)
 
         self.albums = []
+        self._app_config: Optional[AppConfiguration] = None
+        # The idle source which builds the album widgets, see update.
+        self._build_source: Optional[int] = None
+        self.connect("destroy", lambda *_: self._stop_build())
 
-    def update(self, artist: API.Artist, app_config: AppConfiguration, force: bool = False):
-        def remove_all():
-            for c in self.box.get_children():
-                self.box.remove(c)
-
-        if artist is None:
-            remove_all()
+    def update(
+        self,
+        albums: Optional[Sequence[API.Album]],
+        app_config: AppConfiguration,
+        force: bool = False,
+    ):
+        if albums is None:
+            self._stop_build()
+            self._remove_all()
+            self.albums = []
             self.spinner.hide()
             return
 
-        new_albums = sorted(artist.albums or [], key=lambda a: (a.year or float("inf"), a.name))
+        new_albums = sorted(albums, key=lambda a: (a.year or float("inf"), a.name))
 
         if self.albums == new_albums:
-            # Just go through all of the colidren and update them.
+            # Just go through all of the children and update them. Each one reads its
+            # songs on a worker thread and updates when they arrive, so this returns
+            # at once however many albums there are. (Albums which are still to be
+            # built get the newest state when they are.)
+            self._app_config = app_config or self._app_config
             for c in self.box.get_children():
                 c.update(app_config=app_config, force=force)
 
@@ -750,25 +977,62 @@ class AlbumsListWithSongs(Gtk.Overlay):
             return
 
         self.albums = new_albums
-
-        remove_all()
-
-        for album in self.albums:
-            album_with_songs = AlbumWithSongs(album, show_artist_name=False)
-            album_with_songs.connect(
-                "song-clicked",
-                lambda _, *args: self.emit("song-clicked", *args),
-            )
-            album_with_songs.connect("song-selected", self.on_song_selected)
-            album_with_songs.show_all()
-            self.box.add(album_with_songs)
-
-        # Update everything (no force to ensure that if we are online, then everything
-        # is clickable)
-        for c in self.box.get_children():
-            c.update(app_config=app_config)
-
+        # Refreshes come without the app config: keep the last one, or the albums
+        # built now would assume offline mode and grey out their songs.
+        self._app_config = app_config or self._app_config
+        self._stop_build()
+        self._remove_all()
         self.spinner.hide()
+
+        # An album is a cover, a row of buttons and a song list: building a few
+        # hundred of them at once froze the window for seconds. Build them in slices
+        # instead, between which the main loop draws and reacts to input.
+        pending = list(new_albums)
+
+        def build_some() -> bool:
+            deadline = monotonic() + util.MAIN_LOOP_SLICE_SECONDS
+            while pending:
+                self._add_album(pending.pop(0))
+                if monotonic() >= deadline:
+                    break
+            if pending:
+                return True
+            self._build_source = None
+            return False
+
+        # The first slice now, so that the albums at the top are there at once.
+        if build_some():
+            self._build_source = GLib.idle_add(build_some)
+
+    def _add_album(self, album: API.Album):
+        app_config = self._app_config
+        current_song = app_config.state.current_song if app_config else None
+        album_with_songs = AlbumWithSongs(
+            album,
+            show_artist_name=False,
+            # Given here, so that the songs are loaded once, not again by an update.
+            offline_mode=app_config.offline_mode if app_config else None,
+            current_song_id=current_song.id if current_song else None,
+            load_in_background=True,
+        )
+        album_with_songs.connect(
+            "song-clicked",
+            lambda _, *args: self.emit("song-clicked", *args),
+        )
+        album_with_songs.connect("song-selected", self.on_song_selected)
+        album_with_songs.show_all()
+        self.box.add(album_with_songs)
+
+    def _remove_all(self):
+        for c in self.box.get_children():
+            # Destroyed, not just removed: song lists which are still being loaded
+            # for these albums are then dropped when they arrive.
+            c.destroy()
+
+    def _stop_build(self):
+        if self._build_source is not None:
+            GLib.source_remove(self._build_source)
+            self._build_source = None
 
     def on_song_selected(self, album_component: AlbumWithSongs):
         for child in self.box.get_children():

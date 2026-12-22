@@ -87,6 +87,23 @@ def test_hidden_panel_does_not_set_active_tab_width(window):
     assert window.get_child().get_preferred_width().minimum_width <= 720
 
 
+def _skip_unless_screen_fits(width):
+    """
+    A window manager doesn't let a window be wider than the screen, so a test which
+    needs it that wide can only wait in vain there (or, worse, sometimes gets to
+    measure before the window manager steps in). Without a window manager (Xvfb)
+    windows get whatever size they ask for.
+    """
+    screen = Gdk.Screen.get_default()
+    get_window_manager_name = getattr(screen, "get_window_manager_name", None)
+    if get_window_manager_name and get_window_manager_name() == "unknown":
+        return
+    display = Gdk.Display.get_default()
+    monitor = display.get_primary_monitor() or display.get_monitor(0)
+    if monitor and width > monitor.get_workarea().width:
+        pytest.skip(f"the screen is too narrow for a window {width} wide")
+
+
 def _wait_for(predicate):
     loop = GLib.MainLoop()
 
@@ -164,6 +181,7 @@ def test_controls_expand_again_after_split_window_resize(window, monkeypatch, fo
 def test_right_controls_keep_size_and_right_alignment_across_songs(
     styled_gtk, monkeypatch, width, rating, devices
 ):
+    _skip_unless_screen_fits(width)
     monkeypatch.setattr(player_controls.AdapterManager, "can_get_song_rating", lambda: rating)
     controls = player_controls.PlayerControls()
     shell = Gtk.Window()

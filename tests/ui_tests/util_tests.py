@@ -216,3 +216,84 @@ def test_song_popover_offers_download_to(
     else:
         assert button.get_action_name() is None
         assert not button.get_sensitive()
+
+
+def _run_main_loop_until(done: Callable[[], bool], seconds: float = 5):
+    import time
+
+    from gi.repository import GLib
+
+    context = GLib.MainContext.default()
+    deadline = time.monotonic() + seconds
+    while not done() and time.monotonic() < deadline:
+        context.iteration(False)
+    assert done()
+
+
+def test_run_in_slices_spreads_work_over_turns_of_the_main_loop(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import time
+
+    from gi.repository import GLib
+
+    monkeypatch.setattr(util, "MAIN_LOOP_SLICE_SECONDS", 0.002)
+    ran: List[int] = []
+
+    def work(i: int):
+        time.sleep(0.003)
+        ran.append(i)
+        if i == 1:
+            raise ValueError("one failing update must not stop the others")
+
+    for i in range(4):
+        util.run_in_slices(lambda i=i: work(i))
+    assert ran == []  # never called by the caller itself
+
+    context = GLib.MainContext.default()
+    turns = 0
+    while len(ran) < 4 and turns < 100:
+        context.iteration(False)
+        turns += 1
+    assert ran == [0, 1, 2, 3]
+    assert turns >= 4  # each took longer than a slice
+
+
+def test_async_callback_in_background_loads_and_prepares_off_the_main_thread(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Another test may have shut the shared one down.
+    executor = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(util.AdapterManager, "executor", executor)
+    main_thread = threading.current_thread()
+    threads: Dict[str, Any] = {}
+    calls: List[Any] = []
+
+    def load(value: str, before_download: Any = None, force: bool = False) -> Result:
+        threads["load"] = threading.current_thread()
+        return Result(value)
+
+    def prepare(value: str) -> str:
+        threads["prepare"] = threading.current_thread()
+        return value.upper()
+
+    class Widget:
+        @util.async_callback(load, prepare=prepare)
+        def show(self, value: str, app_config: Any = None, **kwargs: Any):
+            threads["show"] = threading.current_thread()
+            calls.append((value, kwargs["order_token"], kwargs["is_partial"]))
+
+    Widget().show("songs", order_token=7, in_background=True)
+    assert calls == []  # the caller never waits for it
+    _run_main_loop_until(lambda: bool(calls))
+    assert calls == [("SONGS", 7, False)]
+    assert threads["load"] is not main_thread and threads["prepare"] is not main_thread
+    assert threads["show"] is main_thread
+
+    # Without it, available data is still handled at once, as before.
+    Widget().show("now")
+    assert calls[-1] == ("NOW", None, False)
+    executor.shutdown()

@@ -335,6 +335,18 @@ class DownloadProgress:
         return self.current_bytes / self.total_bytes
 
 
+@dataclass
+class _ArtistWithAlbums(Artist):
+    """An artist of the index together with their albums from the list of all albums."""
+
+    id: Optional[str]
+    name: str
+    album_count: Optional[int]
+    artist_image_url: Optional[str]
+    starred: Optional[datetime]
+    albums: Optional[Sequence[Album]]
+
+
 class AdapterManager:
     available_adapters: Set[Any] = {FilesystemAdapter, SubsonicAdapter}
     current_download_ids: Set[str] = set()
@@ -1544,6 +1556,8 @@ class AdapterManager:
     @staticmethod
     def sync_song_library(
         on_progress: Callable[[int, Optional[int]], None] = lambda done, total: None,
+        page_size: int = 1000,
+        parallel_requests: int = 1,
     ) -> Result[None]:
         """
         Fetches the whole song library from the ground truth adapter and mirrors it in the
@@ -1557,7 +1571,9 @@ class AdapterManager:
         def do_sync():
             if AdapterManager._offline_mode and ground_truth_adapter.is_networked:
                 raise Exception("Cannot sync the song library in offline mode.")
-            songs = ground_truth_adapter.get_all_songs(on_progress)
+            songs = ground_truth_adapter.get_all_songs(
+                on_progress, page_size=page_size, parallel_requests=parallel_requests
+            )
             caching_adapter.ingest_new_data(CachingAdapter.CachedDataKey.SONGS, None, songs)
 
         return Result(do_sync)
@@ -1684,6 +1700,108 @@ class AdapterManager:
             cache_key=CachingAdapter.CachedDataKey.ARTIST,
             on_result_finished=on_result_finished,
         )
+
+    @staticmethod
+    def can_get_artist_info() -> bool:
+        return AdapterManager._ground_truth_can_do("get_artist_info")
+
+    @staticmethod
+    def get_artist_info(
+        artist_id: str,
+        before_download: Callable[[], None] = lambda: None,
+        force: bool = False,
+    ) -> Result[Artist]:
+        """
+        What is known about the artist (biography, similar artists, picture, links), see
+        :class:`Adapter.get_artist_info`. Much slower than :class:`get_artist` when it
+        has to come from the server.
+        """
+        return AdapterManager._get_from_cache_or_ground_truth(
+            "get_artist_info",
+            artist_id,
+            before_download=before_download,
+            use_ground_truth_adapter=force,
+            cache_key=CachingAdapter.CachedDataKey.ARTIST_INFO,
+        )
+
+    @staticmethod
+    def reload_artist_library(
+        on_progress: Callable[[int, int], None] = lambda done, total: None,
+        is_cancelled: Callable[[], bool] = lambda: False,
+    ) -> Result[None]:
+        """
+        Reloads every artist and their albums from the server.
+
+        Where the server can list all albums, that takes a handful of requests (the
+        artists, and the albums five hundred at a time, each of which says whose it is)
+        instead of one request per artist. Otherwise the artists are asked for one after
+        the other, with ``on_progress(done, total)`` called along the way and
+        ``is_cancelled`` checked between them.
+
+        The artists' info (biography and so on) is not reloaded: see
+        :class:`get_artist_info`.
+        """
+
+        def reload() -> None:
+            instance = AdapterManager._instance
+            assert instance
+            ground_truth, cache = instance.ground_truth_adapter, instance.caching_adapter
+            if AdapterManager._offline_mode and ground_truth.is_networked:
+                raise CacheMissError()
+
+            bulk = (
+                cache is not None
+                and AdapterManager._ground_truth_can_do("get_artists")
+                and AdapterManager._ground_truth_can_do("get_albums")
+                and AlbumSearchQuery.Type.ALPHABETICAL_BY_NAME
+                in ground_truth.supported_artist_query_types
+            )
+            if bulk:
+                assert cache
+                artists = ground_truth.get_artists()
+                query = AlbumSearchQuery(AlbumSearchQuery.Type.ALPHABETICAL_BY_NAME)
+                albums = ground_truth.get_albums(query)
+                albums_by_artist: Dict[str, List[Album]] = {}
+                for album in albums:
+                    if album.artist and album.artist.id:
+                        albums_by_artist.setdefault(album.artist.id, []).append(album)
+                if is_cancelled() or AdapterManager._instance is not instance:
+                    return
+                cache.ingest_new_data(
+                    CachingAdapter.CachedDataKey.ARTIST_LIBRARY,
+                    None,
+                    [
+                        _ArtistWithAlbums(
+                            id=artist.id,
+                            name=artist.name,
+                            album_count=len(albums_by_artist.get(artist.id or "", [])),
+                            artist_image_url=artist.artist_image_url,
+                            starred=artist.starred,
+                            albums=albums_by_artist.get(artist.id or "", []),
+                        )
+                        for artist in artists
+                    ],
+                )
+                cache.ingest_new_data(CachingAdapter.CachedDataKey.ALBUMS, query.strhash(), albums)
+                return
+
+            artists = AdapterManager.get_artists(force=True).result()
+            for i, artist in enumerate(artists):
+                if (
+                    is_cancelled()
+                    or AdapterManager.is_shutting_down
+                    or AdapterManager._instance is not instance  # another server now
+                ):
+                    return
+                on_progress(i, len(artists))
+                if not artist.id:
+                    continue
+                try:
+                    AdapterManager.get_artist(artist.id, force=True).result()
+                except Exception:
+                    logging.exception(f"Could not reload artist {artist.name}")
+
+        return Result(reload)
 
     # Albums
     @staticmethod

@@ -2,6 +2,7 @@ import pickle
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import gi
@@ -126,3 +127,59 @@ def test_song_controls_fit_split_window(panel, preset):
     finally:
         Gtk.StyleContext.remove_provider_for_screen(screen, css)
         settings.props.gtk_theme_name, settings.props.gtk_font_name = old_theme, old_font
+
+
+def _fill(panel: songs.SongsPanel, count: int, unplayable: tuple = ()):
+    for i in range(count):
+        row = [i not in unplayable, f"s{i}", songs.NORMAL_WEIGHT, False]
+        row += [False if c.kind == "toggle" else "" for c in songs.COLUMNS]
+        panel.store.append(row)
+    panel._row_index = {f"s{i}": i for i in range(count)}
+
+
+def test_double_click_queues_the_whole_table_from_the_clicked_song(panel: songs.SongsPanel):
+    _fill(panel, 5000)
+    clicked = Mock()
+    panel.connect("song-clicked", clicked)
+    panel.on_song_activated(None, Gtk.TreePath.new_from_indices([3210]), None)
+    _, index, queue, metadata = clicked.call_args.args
+    assert index == 3210
+    assert len(queue) == 5000 and queue[index] == "s3210"
+    assert metadata == {"active_playlist_id": None, "jump_if_queued": True}
+
+
+def test_offline_queue_leaves_out_songs_which_are_not_downloaded(panel: songs.SongsPanel):
+    _fill(panel, 6, unplayable=(0, 2, 5))
+    panel.offline_mode = True
+    clicked = Mock()
+    panel.connect("song-clicked", clicked)
+    panel.on_song_activated(None, Gtk.TreePath.new_from_indices([3]), None)
+    _, index, queue, _ = clicked.call_args.args
+    assert queue == ["s1", "s3", "s4"] and queue[index] == "s3"
+    # A song which can't be played doesn't start anything.
+    panel.on_song_activated(None, Gtk.TreePath.new_from_indices([2]), None)
+    assert clicked.call_count == 1
+
+
+@pytest.mark.parametrize("clicked_row,expected", [(4, ["s4"]), (1, ["s1", "s7"])])
+def test_right_click_only_uses_checked_songs_when_clicking_one_of_them(
+    panel: songs.SongsPanel, monkeypatch: pytest.MonkeyPatch, clicked_row: int, expected: list
+):
+    _fill(panel, 10)
+    for row in (1, 7):
+        panel.store[row][songs.CHECKED] = True
+    popover = Mock()
+    monkeypatch.setattr(songs.util, "show_song_popover", popover)
+    tree = Mock()
+    path = Gtk.TreePath.new_from_indices([clicked_row])
+    tree.get_path_at_pos.return_value = (path, None, 0, 0)
+    tree.get_selection.return_value.get_selected_rows.return_value = (panel.store, [])
+    tree.convert_tree_to_bin_window_coords.return_value = SimpleNamespace(by=0)
+    tree.convert_tree_to_widget_coords.return_value = SimpleNamespace(wy=0)
+    event = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+    event.button.button = 3
+
+    panel.on_song_button_press(tree, event.button)
+
+    assert popover.call_args.args[0] == expected
+    assert "extra_menu_items" not in popover.call_args.kwargs  # no "Play from here"

@@ -8,7 +8,8 @@ Application Settings
 --------------------
 
 The following settings can be changed for the entire application. They can be
-accessed via the gear icon in the header.
+accessed via "Settings..." in the menu of the music provider button in the header,
+which opens them in a window of their own.
 
 Enable Song Notifications : (``bool``)
     If toggled on, a notification will be shown whenever a new song starts to
@@ -19,6 +20,21 @@ Allow MPRIS to Focus the Window : (``bool``, default off)
     Allows desktop media controls to bring Sublime Music to the foreground through
     MPRIS. When off, MPRIS reports that raising the window is unavailable and ignores
     raise requests. Playback controls still work.
+
+Always Take the Media Keys : (``bool``, default off)
+    On GNOME, Cinnamon and MATE: makes the keyboard's media keys (play/pause, next,
+    previous...) always control Sublime Music while it runs, even when another player
+    is in use. When off, the desktop decides which player gets the keys, as it does for
+    every other player. Use it if the keys end up at an application which plays nothing.
+
+Songs per Request When Syncing : (``int``, default 100)
+    How many songs a sync of the song library (the Songs tab) asks the server for at
+    a time. The progress counts up in these steps: fewer songs per request show
+    progress more often, but the whole sync takes longer.
+
+Parallel Requests When Syncing : (``int``, default 4)
+    How many of those requests are sent to the server at a time. More make the sync
+    faster, as far as the server keeps up; 1 asks for one page after the other.
 
 Replay Gain : (Disabled | Track | Album)
     Configures the replay gain setting for the MPV player. You can disable this

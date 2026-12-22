@@ -8,7 +8,7 @@ import bleach
 from gi.repository import Gdk, GLib, GObject, Gtk, Pango
 
 from ..adapters import AdapterManager, DownloadProgress, Result, api_objects as API
-from ..config import MAX_PLAY_FROM_HERE_COUNT, AppConfiguration, ProviderConfiguration
+from ..config import AppConfiguration, ProviderConfiguration
 from ..players import PlayerManager
 from ..players.chromecast import ChromecastPlayer
 from ..players.upnp import UPnPPlayer
@@ -242,10 +242,12 @@ class MainWindow(Gtk.ApplicationWindow):
                 )
 
             self.provider_options_box.show_all()
+        self.switch_provider_button.set_visible(len(other_providers) > 0)
 
         # Main Settings
         self.notification_switch.set_active(app_config.song_play_notification)
         self.mpris_raise_switch.set_active(app_config.mpris_allow_raise)
+        self.grab_media_keys_switch.set_active(app_config.grab_media_keys)
         self.confirm_queue_replacement_switch.set_active(app_config.confirm_queue_replacement)
         self.queue_replacement_warning_size_entry.set_value(
             app_config.queue_replacement_warning_size
@@ -253,9 +255,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self.queue_replacement_warning_size_entry.set_sensitive(
             app_config.confirm_queue_replacement
         )
-        self.play_from_here_count_entry.set_value(app_config.play_from_here_count)
         self.song_library_sync_interval_entry.set_value(
             app_config.song_library_sync_interval_minutes
+        )
+        self.song_library_sync_page_size_entry.set_value(app_config.song_library_sync_page_size)
+        self.song_library_sync_parallel_requests_entry.set_value(
+            app_config.song_library_sync_parallel_requests
         )
         self.resume_prompt_timeout_entry.set_value(app_config.resume_prompt_timeout_seconds)
         self.go_to_album_fallback_combo.set_active_id(app_config.go_to_album_fallback_sort)
@@ -598,22 +603,14 @@ class MainWindow(Gtk.ApplicationWindow):
         self.downloads_popover.set_relative_to(self.downloads_menu_button)
         button_box.add(self.downloads_menu_button)
 
-        # Menu button
-        self.main_menu_popover = self._create_main_menu()
-        main_menu_button = IconMenuButton(
-            "emblem-system-symbolic",
-            tooltip_text="Open Sublime Music settings",
-            popover=self.main_menu_popover,
-        )
-        main_menu_button.connect("clicked", self._on_main_menu_clicked)
-        self.main_menu_popover.set_relative_to(main_menu_button)
-        button_box.add(main_menu_button)
+        # The settings have a window of their own, opened from the server menu.
+        self.settings_window = self._create_settings_window()
 
-        # Server icon and change server dropdown
+        # Server icon, with the server menu
         self.server_connection_popover = self._create_server_connection_popover()
         self.server_connection_menu_button = IconMenuButton(
             "list-add-symbolic",
-            tooltip_text="Server connection settings",
+            tooltip_text="Music provider and settings",
             popover=self.server_connection_popover,
         )
         self.server_connection_menu_button.connect(
@@ -829,22 +826,27 @@ class MainWindow(Gtk.ApplicationWindow):
         vbox.add(offline_box)
 
         edit_button = self._create_model_button(
-            "Edit Configuration...", action_name="edit-current-music-provider"
+            "Edit Server...", action_name="edit-current-music-provider"
         )
         vbox.add(edit_button)
 
         vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
-        music_provider_button = self._create_model_button(
+        # Only shown while there is another provider to switch to, see update.
+        self.switch_provider_button = self._create_model_button(
             "Switch Music Provider",
             menu_name="switch-provider",
+            no_show_all=True,
         )
-        vbox.add(music_provider_button)
+        vbox.add(self.switch_provider_button)
 
         add_new_music_provider_button = self._create_model_button(
             "Add New Music Provider...", action_name="add-new-music-provider"
         )
         vbox.add(add_new_music_provider_button)
+
+        vbox.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        vbox.add(self._create_model_button("Settings...", clicked_fn=self._show_settings))
         menu.add(vbox)
 
         # Create the "Switch Provider" sub-menu.
@@ -863,9 +865,21 @@ class MainWindow(Gtk.ApplicationWindow):
         menu.child_set_property(switch_provider_options, "submenu", "switch-provider")
         return menu
 
-    def _create_main_menu(self) -> Gtk.PopoverMenu:
-        main_menu = Gtk.PopoverMenu()
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, name="main-menu-box")
+    def _create_settings_window(self) -> Gtk.Window:
+        """
+        The application settings. The window is created once and hidden when closed, so
+        that ``update`` can always set the controls.
+        """
+        window = Gtk.Window(
+            title="Settings",
+            transient_for=self,
+            destroy_with_parent=True,
+            type_hint=Gdk.WindowTypeHint.DIALOG,
+        )
+        window.set_default_size(520, 640)
+        window.connect("delete-event", lambda *_: window.hide() or True)
+        window.connect("key-press-event", self._on_settings_key_press)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, name="settings-box")
 
         # Notifications
         notifications_box, self.notification_switch = self._create_toggle_menu_button(
@@ -876,6 +890,15 @@ class MainWindow(Gtk.ApplicationWindow):
             "Allow MPRIS to Focus the Window", "mpris_allow_raise"
         )
         vbox.add(mpris_box)
+        grab_media_keys_box, self.grab_media_keys_switch = self._create_toggle_menu_button(
+            "Always Take the Media Keys", "grab_media_keys"
+        )
+        grab_media_keys_box.set_tooltip_text(
+            "Send the keyboard's media keys to Sublime Music even while another player "
+            "is in use (GNOME, Cinnamon and MATE). When off, the desktop decides which "
+            "player gets them."
+        )
+        vbox.add(grab_media_keys_box)
 
         # PLAY QUEUE SETTINGS
         # ==============================================================================
@@ -895,17 +918,6 @@ class MainWindow(Gtk.ApplicationWindow):
             "Only When Longer Than (Songs)", 1, 1000, 1, "queue_replacement_warning_size"
         )
         vbox.add(queue_replacement_warning_size_box)
-        (
-            play_from_here_count_box,
-            self.play_from_here_count_entry,
-        ) = self._create_spin_button_menu_item(
-            '"Play from Here" Queues (Songs)',
-            1,
-            MAX_PLAY_FROM_HERE_COUNT,
-            16,
-            "play_from_here_count",
-        )
-        vbox.add(play_from_here_count_box)
         (
             resume_prompt_timeout_box,
             self.resume_prompt_timeout_entry,
@@ -948,6 +960,28 @@ class MainWindow(Gtk.ApplicationWindow):
             "Auto-Sync Every (Minutes, 0 = Off)", 0, 1440, 5, "song_library_sync_interval_minutes"
         )
         vbox.add(song_library_sync_interval_box)
+        (
+            song_library_sync_page_size_box,
+            self.song_library_sync_page_size_entry,
+        ) = self._create_spin_button_menu_item(
+            "Songs per Request When Syncing", 50, 1000, 50, "song_library_sync_page_size"
+        )
+        song_library_sync_page_size_box.set_tooltip_text(
+            "The sync's progress counts up in steps of this many songs. Fewer songs per "
+            "request show progress more often, but the whole sync takes longer."
+        )
+        vbox.add(song_library_sync_page_size_box)
+        (
+            song_library_sync_parallel_requests_box,
+            self.song_library_sync_parallel_requests_entry,
+        ) = self._create_spin_button_menu_item(
+            "Parallel Requests When Syncing", 1, 16, 1, "song_library_sync_parallel_requests"
+        )
+        song_library_sync_parallel_requests_box.set_tooltip_text(
+            "How many of those requests are sent to the server at a time. More make the "
+            "sync faster, as far as the server keeps up."
+        )
+        vbox.add(song_library_sync_parallel_requests_box)
 
         # DEVICES
         # ==============================================================================
@@ -1006,16 +1040,23 @@ class MainWindow(Gtk.ApplicationWindow):
         )
         vbox.add(max_concurrent_downloads)
 
-        # As tall as the settings need, but scrollable when the window is too short to
-        # show them all (the height limit is set whenever the menu opens).
-        self.main_menu_scroll = Gtk.ScrolledWindow(
-            hscrollbar_policy=Gtk.PolicyType.NEVER,
-            propagate_natural_height=True,
-            propagate_natural_width=True,
+        scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=True
         )
-        self.main_menu_scroll.add(vbox)
-        main_menu.add(self.main_menu_scroll)
-        return main_menu
+        scroll.add(vbox)
+        window.add(scroll)
+        return window
+
+    def _show_settings(self, *args):
+        self.server_connection_popover.popdown()
+        self.settings_window.show_all()
+        self.settings_window.present()
+
+    def _on_settings_key_press(self, window: Gtk.Window, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            window.hide()
+            return True
+        return False
 
     def _create_search_popup(self) -> Gtk.PopoverMenu:
         self.search_popup = Gtk.PopoverMenu(modal=False)
@@ -1135,16 +1176,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self.server_connection_popover.popup()
         self.server_connection_popover.show_all()
 
-    def _on_main_menu_clicked(self, button: Gtk.Widget, *args):
-        # The popover can't extend past the window: allow the space below the button,
-        # minus room for the popover's arrow and frame.
-        button_bottom = button.translate_coordinates(self, 0, button.get_allocated_height())
-        if button_bottom:
-            available = self.get_allocated_height() - button_bottom[1] - 40
-            self.main_menu_scroll.set_max_content_height(max(100, available))
-        self.main_menu_popover.popup()
-        self.main_menu_popover.show_all()
-
     def _on_search_entry_focus(self, *args):
         self._show_search()
 
@@ -1197,6 +1228,12 @@ class MainWindow(Gtk.ApplicationWindow):
         def search_result_callback(result: API.SearchResult):
             GLib.idle_add(apply_results, result)
 
+        def show_search_loading() -> bool:
+            # Queued from the search's worker thread, so the search may be over by now.
+            if idx == self.search_idx and self._search_pending:
+                self._set_search_loading(True)
+            return False
+
         def search_result_done(r: Result):
             try:
                 r.result()
@@ -1217,7 +1254,7 @@ class MainWindow(Gtk.ApplicationWindow):
         search_result = AdapterManager.search(
             query,
             search_callback=search_result_callback,
-            before_download=lambda: self._set_search_loading(True),
+            before_download=lambda: GLib.idle_add(show_search_loading),
         )
         self.searches.add(search_result)
         search_result.add_done_callback(search_result_done)

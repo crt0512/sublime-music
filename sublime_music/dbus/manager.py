@@ -10,7 +10,13 @@ from gi.repository import Gio, GLib
 from ..adapters import AdapterManager, CacheMissError
 from ..config import AppConfiguration
 from ..players import PlayerManager
-from ..ui.state import RepeatType
+from ..ui.state import (
+    QUEUE_VIEW_LEAD,
+    QUEUE_VIEW_SIZE,
+    QUEUE_VIEW_STEP,
+    RepeatType,
+    play_queue_window,
+)
 from ..util import resolve_path
 
 
@@ -260,7 +266,7 @@ class DBusManager:
                 "CanControl": True,
             },
             "org.mpris.MediaPlayer2.TrackList": {
-                "Tracks": DBusManager.get_dbus_playlist(state.play_queue),
+                "Tracks": DBusManager.get_dbus_tracks(state.play_queue, state.current_song_index),
                 "CanEditTracks": False,
             },
             "org.mpris.MediaPlayer2.Playlists": {
@@ -359,6 +365,26 @@ class DBusManager:
             seen_counts[song_id] += 1
 
         return tracks
+
+    @staticmethod
+    def get_dbus_tracks(play_queue: Tuple[str, ...], current_index: int) -> List[str]:
+        """
+        The MPRIS track list: the play queue, or for a long queue the part of it
+        around the current song (the same part which the queue popover lists). The
+        whole list goes over DBus every time it changes, and clients ask for the
+        metadata of every track in it.
+
+        >>> DBusManager.get_dbus_tracks(("2", "1", "3", "1"), 2)
+        ['/song/2/0', '/song/1/0', '/song/3/0', '/song/1/1']
+        >>> queue = tuple(str(i) for i in range(1000))
+        >>> tracks = DBusManager.get_dbus_tracks(queue, 420)
+        >>> len(tracks), tracks[0], tracks[-1]
+        (250, '/song/350/0', '/song/599/0')
+        """
+        window = play_queue_window(
+            current_index, len(play_queue), QUEUE_VIEW_SIZE, QUEUE_VIEW_LEAD, QUEUE_VIEW_STEP
+        )
+        return DBusManager.get_dbus_playlist(play_queue)[window.start : window.stop]
 
     @staticmethod
     def _changed_properties(

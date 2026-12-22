@@ -162,6 +162,7 @@ class FilesystemAdapter(CachingAdapter):
     can_get_song_details = True
     can_get_song_rating = True
     can_get_artist = True
+    can_get_artist_info = True
     can_get_albums = True
     can_get_album = True
     can_get_ignored_articles = True
@@ -810,6 +811,32 @@ class FilesystemAdapter(CachingAdapter):
                 playlist_songs.delete().where(playlist_songs.song.in_(chunk)).execute()
                 models.Song.delete().where(models.Song.id.in_(chunk)).execute()
 
+        # Albums can vanish from the server too, or come back under new IDs after it
+        # rescans: the old ones stayed in the cache, were listed with their artist and
+        # in the album lists, and could never be loaded. The library was just mirrored
+        # in full, so an album which no song belongs to is such a leftover. (Not if
+        # the server doesn't say which album a song belongs to: then this can't tell.)
+        if songs and all((al := s.album) and al.id for s in songs):
+            self._delete_albums(self._songless_album_ids())
+
+    def _songless_album_ids(self, *where: Any) -> List[str]:
+        has_song = models.Song.select().where(models.Song.album == models.Album.id)
+        query = models.Album.select(models.Album.id).where(~fn.EXISTS(has_song), *where)
+        return [album_id for (album_id,) in cast(Iterable[Tuple[str]], query.tuples())]
+
+    def _delete_albums(self, album_ids: Sequence[str]):
+        """Forgets albums: the rows, their place in album lists, and their cache info."""
+        if not album_ids:
+            return
+        logging.info(f"Removing {len(album_ids)} album(s) which are no longer on the server.")
+        listed_albums = models.AlbumQueryResult.albums.get_through_model()
+        for chunk in _chunks(list(album_ids)):
+            listed_albums.delete().where(listed_albums.album.in_(chunk)).execute()
+            models.CacheInfo.delete().where(
+                models.CacheInfo.cache_key == KEYS.ALBUM, models.CacheInfo.parameter.in_(chunk)
+            ).execute()
+            models.Album.delete().where(models.Album.id.in_(chunk)).execute()
+
     def get_artists(self, ignore_cache_miss: bool = False) -> Sequence[API.Artist]:
         return self._get_list(
             models.Artist,
@@ -826,6 +853,14 @@ class FilesystemAdapter(CachingAdapter):
         return self._get_object_details(
             models.Artist, artist_id, CachingAdapter.CachedDataKey.ARTIST
         )
+
+    def get_artist_info(self, artist_id: str) -> API.Artist:
+        artist = self._get_object_details(
+            models.Artist, artist_id, CachingAdapter.CachedDataKey.ARTIST_INFO
+        )
+        if artist is None:
+            raise CacheMissError()
+        return artist
 
     def get_albums(
         self,
@@ -1127,7 +1162,9 @@ class FilesystemAdapter(CachingAdapter):
                     self._do_ingest_new_data(
                         KEYS.COVER_ART_FILE, artist.artist_image_url, data=None
                     )
-                    if artist.artist_image_url
+                    # The picture that came with the artist's info (see ARTIST_INFO)
+                    # is the better one: the artist alone only has a cover.
+                    if artist.artist_image_url and not self._has_artist_info_image(artist_id)
                     else None
                 ),
             }
@@ -1138,35 +1175,84 @@ class FilesystemAdapter(CachingAdapter):
                 setattrs(db_artist, artist_data)
                 db_artist.save()
 
+            if not partial and artist.albums is not None:
+                # This is the artist's whole list of albums. Albums which the cache
+                # has for the artist and the server no longer lists are leftovers
+                # (see _ingest_song_library), unless cached songs still use them.
+                listed = [album.id for album in artist_data["albums"]]
+                self._delete_albums(
+                    self._songless_album_ids(
+                        models.Album.artist == artist_id, models.Album.id.not_in(listed)
+                    )
+                )
+
             return_val = db_artist
+
+        elif data_key == KEYS.ARTIST_INFO:
+            info = cast(API.Artist, data)
+            db_artist = models.Artist.get_or_none(models.Artist.id == param)
+            if db_artist is not None:
+                models.SimilarArtist.delete().where(models.SimilarArtist.artist == param).execute()
+                similar_ids = list(dict.fromkeys(a.id for a in info.similar_artists or [] if a.id))
+                if similar_ids:
+                    models.SimilarArtist.insert_many(
+                        [
+                            {"artist": param, "similar_artist": similar_id, "order": i}
+                            for i, similar_id in enumerate(similar_ids)
+                        ]
+                    ).on_conflict_replace().execute()
+                db_artist.biography = info.biography
+                db_artist.music_brainz_id = info.music_brainz_id
+                db_artist.last_fm_url = info.last_fm_url
+                if info.artist_image_url:
+                    db_artist._artist_image_url = self._do_ingest_new_data(
+                        KEYS.COVER_ART_FILE, info.artist_image_url, data=None
+                    )
+                db_artist.save()
+            else:
+                # Nothing to attach the info to (yet): ask again next time.
+                cache_info.valid = False
+                cache_info.save()
+            return_val = db_artist
+
+        elif data_key == KEYS.ARTIST_LIBRARY:
+            # Every artist with all their albums, in one go. That is as good as having
+            # asked for each artist, so each of them is ingested as complete. Their
+            # albums' song lists stay as they are, unless the album itself changed.
+            def album_fingerprints() -> Dict[str, Tuple[Any, Any]]:
+                query = models.Album.select(
+                    models.Album.id, models.Album.song_count, models.Album.duration
+                )
+                rows = cast(Iterable[Tuple[str, Any, Any]], query.tuples())
+                return {id_: (count, duration) for id_, count, duration in rows}
+
+            before = album_fingerprints()
+            for a in data:
+                self._do_ingest_new_data(KEYS.ARTIST, a.id, a)
+            self._set_artist_index(data)
+            artists_info, _ = models.CacheInfo.get_or_create(
+                cache_key=KEYS.ARTISTS,
+                parameter=None,
+                defaults={"last_ingestion_time": now, "valid": True},
+            )
+            artists_info.valid = True
+            artists_info.last_ingestion_time = now
+            artists_info.save()
+            changed = [
+                id_
+                for id_, fingerprint in album_fingerprints().items()
+                if id_ in before and before[id_] != fingerprint
+            ]
+            for i in range(0, len(changed), 500):
+                models.CacheInfo.update(valid=False).where(
+                    models.CacheInfo.cache_key == KEYS.ALBUM,
+                    models.CacheInfo.parameter.in_(changed[i : i + 500]),
+                ).execute()
 
         elif data_key == KEYS.ARTISTS:
             for a in data:
                 self._do_ingest_new_data(KEYS.ARTIST, a.id, a, partial=True)
-            # Only the artists in the index are listed in the Artists tab; the index
-            # request settles it for every cached artist.
-            index_ids = [a.id for a in data]
-            models.Artist.update(in_index=False).execute()
-            for i in range(0, len(index_ids), 500):
-                models.Artist.update(in_index=True).where(
-                    models.Artist.id.in_(index_ids[i : i + 500])
-                ).execute()
-            # Remove the artists which are no longer on the server, but keep the ones
-            # that cached songs or albums still refer to. Servers which only index album
-            # artists never list the track artists, and deleting those would leave the
-            # songs with dangling references.
-            models.Artist.delete().where(
-                models.Artist.id.not_in([a.id for a in data])
-                & ~models.Artist.id.startswith("invalid")
-                & models.Artist.id.not_in(
-                    models.Song.select(models.Song.artist).where(models.Song.artist.is_null(False))
-                )
-                & models.Artist.id.not_in(
-                    models.Album.select(models.Album.artist).where(
-                        models.Album.artist.is_null(False)
-                    )
-                )
-            ).execute()
+            self._set_artist_index(data)
 
         elif data_key == KEYS.COVER_ART_FILE:
             cache_info.file_id = param
@@ -1399,6 +1485,44 @@ class FilesystemAdapter(CachingAdapter):
 
         cache_info.save()
         return return_val if return_val is not None else cache_info
+
+    def _has_artist_info_image(self, artist_id: str) -> bool:
+        """Whether the artist's picture is the one that came with their info."""
+        return (
+            models.CacheInfo.select()
+            .where(
+                models.CacheInfo.cache_key == KEYS.ARTIST_INFO,
+                models.CacheInfo.parameter == artist_id,
+            )
+            .exists()
+            and models.Artist.select()
+            .where(models.Artist.id == artist_id, models.Artist._artist_image_url.is_null(False))
+            .exists()
+        )
+
+    def _set_artist_index(self, data: Sequence[API.Artist]):
+        # Only the artists in the index are listed in the Artists tab; the index
+        # request settles it for every cached artist.
+        index_ids = [a.id for a in data]
+        models.Artist.update(in_index=False).execute()
+        for i in range(0, len(index_ids), 500):
+            models.Artist.update(in_index=True).where(
+                models.Artist.id.in_(index_ids[i : i + 500])
+            ).execute()
+        # Remove the artists which are no longer on the server, but keep the ones
+        # that cached songs or albums still refer to. Servers which only index album
+        # artists never list the track artists, and deleting those would leave the
+        # songs with dangling references.
+        models.Artist.delete().where(
+            models.Artist.id.not_in([a.id for a in data])
+            & ~models.Artist.id.startswith("invalid")
+            & models.Artist.id.not_in(
+                models.Song.select(models.Song.artist).where(models.Song.artist.is_null(False))
+            )
+            & models.Artist.id.not_in(
+                models.Album.select(models.Album.artist).where(models.Album.artist.is_null(False))
+            )
+        ).execute()
 
     def _do_invalidate_data(
         self,

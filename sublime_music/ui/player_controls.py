@@ -14,7 +14,13 @@ from ..util import resolve_path
 from . import util
 from .common import IconButton, IconToggleButton, RatingButtonBox, SpinnerImage
 from .common.rating_button import RatingButton
-from .state import RepeatType
+from .state import (
+    QUEUE_VIEW_LEAD,
+    QUEUE_VIEW_SIZE,
+    QUEUE_VIEW_STEP,
+    RepeatType,
+    play_queue_window,
+)
 
 
 def format_and_bit_rate(song: Song) -> str:
@@ -42,6 +48,10 @@ class _SongScrubber(Gtk.Scale):
     def do_get_preferred_width(self) -> Tuple[int, int]:
         minimum, natural = Gtk.Scale.do_get_preferred_width(self)
         return minimum, max(natural, 400)
+
+
+# How long after opening the queue popover its list is scrolled to the playing song.
+QUEUE_OPEN_SCROLL_DELAY_MS = 100
 
 
 class PlayerControls(Gtk.ActionBar):
@@ -75,6 +85,11 @@ class PlayerControls(Gtk.ActionBar):
     current_device = None
     current_playing_index: Optional[int] = None
     current_play_queue: Tuple[str, ...] = ()
+    # The queue popover lists a window of a long play queue (see play_queue_window):
+    # where the window starts in the queue, and the songs in it. A row's index in
+    # play_queue_store plus the start is the song's index in the play queue.
+    play_queue_window_start = 0
+    shown_play_queue: Tuple[str, ...] = ()
     cover_art_update_order_token = 0
     play_queue_update_order_token = 0
     offline_mode = False
@@ -261,6 +276,7 @@ class PlayerControls(Gtk.ActionBar):
 
         self.load_play_queue_button.set_sensitive(not self.offline_mode)
         self.clear_play_queue_button.set_sensitive(len(app_config.state.play_queue) > 0)
+        self.scroll_to_playing_button.set_sensitive(app_config.state.current_song_index >= 0)
         if app_config.state.loading_play_queue:
             self.play_queue_spinner.start()
             self.play_queue_spinner.show()
@@ -272,24 +288,53 @@ class PlayerControls(Gtk.ActionBar):
         force |= self.offline_mode != app_config.offline_mode
         self.offline_mode = app_config.offline_mode
         if not force and (
-            self.current_play_queue == app_config.state.play_queue
+            (
+                self.current_play_queue is app_config.state.play_queue
+                or self.current_play_queue == app_config.state.play_queue
+            )
             and self.current_playing_index == app_config.state.current_song_index
         ):
             return
-        self.current_play_queue = app_config.state.play_queue
-        self.current_playing_index = app_config.state.current_song_index
+        previous_playing_index = self.current_playing_index
+        self.current_play_queue = play_queue = app_config.state.play_queue
+        self.current_playing_index = current_index = app_config.state.current_song_index
+
+        # Only a window of a long queue is listed: every row needs the song's details
+        # and cover, which for a queue of thousands froze the app.
+        play_queue_len = len(play_queue)
+        window = play_queue_window(
+            current_index, play_queue_len, QUEUE_VIEW_SIZE, QUEUE_VIEW_LEAD, QUEUE_VIEW_STEP
+        )
+        shown_play_queue = play_queue[window.start : window.stop]
 
         # Set the Play Queue button popup.
-        play_queue_len = len(app_config.state.play_queue)
         if play_queue_len == 0:
             self.popover_label.set_markup("<b>Play Queue</b>")
         else:
             song_label = util.pluralize("song", play_queue_len)
-            self.popover_label.set_markup(f"<b>Play Queue:</b> {play_queue_len} {song_label}")
+            markup = f"<b>Play Queue:</b> {play_queue_len:,} {song_label}"
+            if len(window) < play_queue_len:
+                markup += f"\n<small>Showing {window.start + 1:,}–{window.stop:,}</small>"
+            self.popover_label.set_markup(markup)
 
-        # TODO (#207) this is super freaking stupid inefficient.
-        # IDEAS: batch it, don't get the queue until requested
         self.editing_play_queue_song_list = True
+
+        if (
+            not force
+            and window.start == self.play_queue_window_start
+            and shown_play_queue == self.shown_play_queue
+            and len(self.play_queue_store) == len(shown_play_queue)
+        ):
+            # The same songs are listed and only the playing one changed, which is
+            # what happens on every song change: just move the playing mark.
+            for index, playing in ((previous_playing_index, False), (current_index, True)):
+                if index is not None and index in window:
+                    self.play_queue_store[index - window.start][3] = playing
+            self.editing_play_queue_song_list = False
+            return
+
+        self.play_queue_window_start = window.start
+        self.shown_play_queue = shown_play_queue
 
         new_store = []
 
@@ -345,16 +390,13 @@ class PlayerControls(Gtk.ActionBar):
             if filename:
                 self.play_queue_store[idx][1] = filename
 
-        current_play_queue = [x[-1] for x in self.play_queue_store]
-        if app_config.state.play_queue != current_play_queue:
+        if list(shown_play_queue) != [x[-1] for x in self.play_queue_store]:
             self.play_queue_update_order_token += 1
 
+        # ``i`` is the row in the list, not the song's index in the play queue.
         song_details_results = []
         for i, (song_id, cached_status) in enumerate(
-            zip(
-                app_config.state.play_queue,
-                AdapterManager.get_cached_statuses(app_config.state.play_queue),
-            )
+            zip(shown_play_queue, AdapterManager.get_cached_statuses(shown_play_queue))
         ):
             song_details_result = AdapterManager.get_song_details(song_id)
 
@@ -383,7 +425,7 @@ class PlayerControls(Gtk.ActionBar):
                     ),
                     cover_art_filename,
                     label,
-                    i == app_config.state.current_song_index,
+                    window.start + i == current_index,
                     song_id,
                 ]
             )
@@ -548,7 +590,6 @@ class PlayerControls(Gtk.ActionBar):
         if self.play_queue_popover.is_visible():
             self.play_queue_popover.popdown()
         else:
-            # TODO (#88): scroll the currently playing song into view.
             self.play_queue_popover.popup()
             self.play_queue_popover.show_all()
 
@@ -556,14 +597,26 @@ class PlayerControls(Gtk.ActionBar):
             if not AdapterManager.can_get_play_queue():
                 self.load_play_queue_button.hide()
 
+            # Open at the playing song. A moment later, once the popover has laid the
+            # list out: before that the tree view has nowhere to scroll to.
+            GLib.timeout_add(QUEUE_OPEN_SCROLL_DELAY_MS, self.scroll_to_playing_song)
+
+    def scroll_to_playing_song(self) -> bool:
+        """Scrolls the queue list so that the playing song is a little below its top."""
+        index = self.current_playing_index
+        row = None if index is None else index - self.play_queue_window_start
+        if row is not None and 0 <= row < len(self.play_queue_store):
+            path = Gtk.TreePath.new_from_indices([row])
+            self.play_queue_list.scroll_to_cell(path, None, True, 0.15, 0)
+        return False
+
     def on_song_activated(self, t: Any, idx: Gtk.TreePath, c: Any):
         if not self.play_queue_store[idx[0]][0]:
             return
-        # The song ID is in the last column of the model.
         self.emit(
             "song-clicked",
-            idx.get_indices()[0],
-            [m[-1] for m in self.play_queue_store],
+            self.play_queue_window_start + idx.get_indices()[0],
+            self.current_play_queue,
             {"no_reshuffle": True},
         )
 
@@ -696,7 +749,9 @@ class PlayerControls(Gtk.ActionBar):
                 paths = [clicked_path[0]]
                 allow_deselect = True
 
-            self._show_queue_song_popover(tree, event, [p.get_indices()[0] for p in paths])
+            self._show_queue_song_popover(
+                tree, event, [self.play_queue_window_start + p.get_indices()[0] for p in paths]
+            )
 
             # If the click was on a selected row, don't deselect anything.
             if not allow_deselect:
@@ -710,7 +765,7 @@ class PlayerControls(Gtk.ActionBar):
             event.button != 3
             or self.info_song is None
             or index is None
-            or not 0 <= index < len(self.play_queue_store)
+            or not 0 <= index < len(self.current_play_queue)
         ):
             return False
 
@@ -720,7 +775,8 @@ class PlayerControls(Gtk.ActionBar):
     def _show_queue_song_popover(
         self, widget: Gtk.Widget, event: Gdk.EventButton, indices: List[int]
     ):
-        song_ids = [self.play_queue_store[index][-1] for index in indices]
+        """:param indices: the songs' indices in the play queue."""
+        song_ids = [self.current_play_queue[index] for index in indices]
 
         def on_download_state_change(song_id: str):
             # The song could be in a list anywhere in the window.
@@ -751,14 +807,18 @@ class PlayerControls(Gtk.ActionBar):
         # which one comes first, but just in case, we have this
         # reordering_play_queue_song_list flag.
         if self.reordering_play_queue_song_list:
-            currently_playing_index = [
-                i for i, s in enumerate(self.play_queue_store) if s[3]  # playing
-            ][0]
+            # The list is a window of the queue: put its new order back in its place.
+            start = self.play_queue_window_start
+            shown = tuple(s[-1] for s in self.play_queue_store)
+            queue = self.current_play_queue
+            playing = [i for i, s in enumerate(self.play_queue_store) if s[3]]
             self.emit(
                 "refresh-window",
                 {
-                    "current_song_index": currently_playing_index,
-                    "play_queue": tuple(s[-1] for s in self.play_queue_store),
+                    "current_song_index": (
+                        start + playing[0] if playing else self.current_playing_index
+                    ),
+                    "play_queue": queue[:start] + shown + queue[start + len(shown) :],
                 },
                 False,
             )
@@ -1034,6 +1094,12 @@ class PlayerControls(Gtk.ActionBar):
         )
         self.clear_play_queue_button.set_action_name("app.clear-play-queue")
         play_queue_popover_header.pack_end(self.clear_play_queue_button, False, False, 0)
+
+        self.scroll_to_playing_button = IconButton(
+            "find-location-symbolic", "Scroll to the Playing Song", margin=5
+        )
+        self.scroll_to_playing_button.connect("clicked", lambda _: self.scroll_to_playing_song())
+        play_queue_popover_header.pack_end(self.scroll_to_playing_button, False, False, 0)
 
         play_queue_popover_box.add(play_queue_popover_header)
 

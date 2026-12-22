@@ -14,6 +14,10 @@ directly, and re-grabs them whenever its window gains focus so that it also wins
 other grabbers. The MPRIS interface stays in place for everything else (``playerctl``,
 panel applets, KDE Connect, ...).
 
+The price is that no other player gets the keys while Sublime Music runs, whether it
+is playing or not. The app therefore only does this when the user switches on "Always
+Take the Media Keys" (``AppConfiguration.grab_media_keys``, off by default).
+
 The module does nothing on desktops without such a daemon (KDE, sway, ...), where the
 media keys keep reaching Sublime Music through MPRIS as before.
 """

@@ -65,7 +65,13 @@ from .ui import util
 from .ui.albums import go_to_album_query
 from .ui.configure_provider import ConfigureProviderDialog
 from .ui.main import MainWindow
-from .ui.state import RepeatType, UIState
+from .ui.state import (
+    SERVER_QUEUE_LEAD,
+    SERVER_QUEUE_SIZE,
+    RepeatType,
+    UIState,
+    play_queue_window,
+)
 from .util import resolve_path
 
 MACOS_THEME_SYNC_INTERVAL_SECONDS = 5
@@ -242,8 +248,11 @@ class SublimeMusicApp(Gtk.Application):
             )
         else:
             # GNOME-style desktops hand the keyboard's media keys to whoever grabbed
-            # them through the settings daemon, before falling back to MPRIS. The
-            # callbacks arrive on the main loop, so they can drive the app directly.
+            # them through the settings daemon, before falling back to MPRIS. Grabbing
+            # takes the keys away from every other player, so it is opt-in (see
+            # AppConfiguration.grab_media_keys); without it the keys reach us through
+            # MPRIS like they reach any other player. The callbacks arrive on the main
+            # loop, so they can drive the app directly.
             self.desktop_media_keys = DesktopMediaKeys(
                 "Sublime Music",
                 play_pause=self.on_play_pause,
@@ -253,7 +262,8 @@ class SublimeMusicApp(Gtk.Application):
                 repeat=self.on_repeat_press,
                 shuffle=self.on_shuffle_press,
             )
-            self.desktop_media_keys.start()
+            if self.app_config.grab_media_keys:
+                self.desktop_media_keys.start()
 
     def do_activate(self):
         # We only allow a single window and raise any existing ones
@@ -550,24 +560,18 @@ class SublimeMusicApp(Gtk.Application):
                 # We are lucky, just return an empty list.
                 return GLib.Variant("(aa{sv})", ([],))
 
-            # Have to calculate all of the metadatas so that we can deal with
-            # repeat song IDs.
+            # Look the requested tracks up by their position in the play queue (track
+            # IDs tell repeated songs apart), and read the metadata of only those: the
+            # queue may hold thousands of songs. In the order they were requested.
+            play_queue = self.app_config.state.play_queue
+            index_of = {
+                track_id: i for i, track_id in enumerate(DBusManager.get_dbus_playlist(play_queue))
+            }
             metadatas: Iterable[Any] = [
-                self.dbus_manager.get_mpris_metadata(
-                    i,
-                    self.app_config.state.play_queue,
-                )
-                for i in range(len(self.app_config.state.play_queue))
+                self.dbus_manager.get_mpris_metadata(index_of[track_id], play_queue)
+                for track_id in track_ids
+                if track_id in index_of
             ]
-
-            # Get rid of all of the tracks that were not requested.
-            metadatas = list(filter(lambda m: m["mpris:trackid"] in track_ids, metadatas))
-
-            assert len(metadatas) == len(track_ids)
-
-            # Sort them so they get returned in the same order as they were
-            # requested.
-            metadatas = sorted(metadatas, key=lambda m: track_ids.index(m["mpris:trackid"]))
 
             # Turn them into dictionaries that can actually be serialized into
             # a GLib.Variant.
@@ -710,6 +714,8 @@ class SublimeMusicApp(Gtk.Application):
                 self._set_player_enabled(ChromecastPlayer, chromecast_enabled)
             if (upnp_enabled := settings.get("upnp_enabled")) is not None:
                 self._set_player_enabled(UPnPPlayer, upnp_enabled)
+            if (grab := settings.get("grab_media_keys")) is not None:
+                self._set_media_keys_grabbed(grab)
 
             del state_updates["__settings__"]
             self.app_config.save()
@@ -1071,6 +1077,16 @@ class SublimeMusicApp(Gtk.Application):
         metadata: Dict[str, Any],
     ):
         song_queue = tuple(song_queue)
+        if metadata.get("jump_if_queued"):
+            index = self._index_in_play_queue(song_index, song_queue)
+            if index is not None:
+                # These songs, in this order, are what is queued: play the clicked one
+                # where it is in the queue. Nothing is replaced (so there is nothing to
+                # ask about), and a shuffled queue keeps its order.
+                self.app_config.state.active_playlist_id = metadata.get("active_playlist_id")
+                self.play_song(index, reset=True)
+                return
+
         queue_length = len(self.app_config.state.play_queue)
         if (
             self.app_config.confirm_queue_replacement
@@ -1084,6 +1100,24 @@ class SublimeMusicApp(Gtk.Application):
             )
             return
         self._play_clicked_songs(song_index, song_queue, metadata)
+
+    def _index_in_play_queue(self, song_index: int, song_queue: Tuple[str, ...]) -> Optional[int]:
+        """
+        Where the song at ``song_index`` of ``song_queue`` is in the play queue, if the
+        play queue was made from exactly ``song_queue`` (shuffled since or not).
+        """
+        state = self.app_config.state
+        if not 0 <= song_index < len(song_queue):
+            return None
+        if song_queue == state.play_queue:
+            return song_index
+        if state.shuffle_on and song_queue == state.old_play_queue:
+            # The same songs in another order. (Each song is in a table once.)
+            try:
+                return state.play_queue.index(song_queue[song_index])
+            except ValueError:
+                return None
+        return None
 
     def _play_clicked_songs(
         self, song_index: int, song_queue: Tuple[str, ...], metadata: Dict[str, Any]
@@ -1113,10 +1147,11 @@ class SublimeMusicApp(Gtk.Application):
         )
 
     def on_songs_removed(self, win: Any, song_indexes_to_remove: List[int]):
+        removed = set(song_indexes_to_remove)
         self.app_config.state.play_queue = tuple(
             song_id
             for i, song_id in enumerate(self.app_config.state.play_queue)
-            if i not in song_indexes_to_remove
+            if i not in removed
         )
 
         # Determine how many songs before the currently playing one were also
@@ -1328,9 +1363,19 @@ class SublimeMusicApp(Gtk.Application):
             )
         return False
 
+    def _set_media_keys_grabbed(self, grab: bool):
+        """Starts or stops grabbing the keyboard's media keys, as the setting changes."""
+        if not self.desktop_media_keys:
+            return
+        # Stopping first makes this safe to call when the grab is already in that state.
+        self.desktop_media_keys.shutdown()
+        if grab:
+            self.desktop_media_keys.start()
+
     def on_window_focus_in(self, *args) -> bool:
         # The settings daemon sends the media keys to the most recent grabber, so grab
-        # them again in case another player grabbed them since we did.
+        # them again in case another player grabbed them since we did. (Does nothing
+        # unless grabbing is switched on.)
         if self.desktop_media_keys:
             self.desktop_media_keys.grab()
         return False
@@ -1382,7 +1427,7 @@ class SublimeMusicApp(Gtk.Application):
                 datetime.now(),
             )
         ):
-            self.window.songs_panel.start_sync()
+            self.window.songs_panel.start_sync(self.app_config)
         return True  # keep the timer running
 
     def sync_macos_system_theme(self) -> bool:
@@ -1540,12 +1585,11 @@ class SublimeMusicApp(Gtk.Application):
                         (self.app_config.state.song_progress - new_song_progress).total_seconds()
                     )
 
-                if (
-                    self.app_config.state.play_queue == new_play_queue
-                    and self.app_config.state.current_song
-                ):
-                    song_index = self.app_config.state.current_song_index
-                    if song_index == play_queue.current_index and progress_diff < 15:
+                # Compare with what this app would have saved: of a long queue that
+                # is only the part around the current song.
+                saved_queue, saved_index = self._play_queue_to_save()
+                if saved_queue == new_play_queue and self.app_config.state.current_song:
+                    if saved_index == play_queue.current_index and progress_diff < 15:
                         return
 
                 # Show a notification to resume the play queue.
@@ -1918,8 +1962,22 @@ class SublimeMusicApp(Gtk.Application):
         self.last_play_queue_update = position or timedelta(0)
 
         if AdapterManager.can_save_play_queue() and self.app_config.state.current_song:
+            song_ids, current_song_index = self._play_queue_to_save()
             AdapterManager.save_play_queue(
-                song_ids=self.app_config.state.play_queue,
-                current_song_index=self.app_config.state.current_song_index,
+                song_ids=song_ids,
+                current_song_index=current_song_index,
                 position=position,
             )
+
+    def _play_queue_to_save(self) -> Tuple[Tuple[str, ...], int]:
+        """
+        The play queue as it is saved to the server, and the current song's index in
+        it. Every song's ID goes into the request, so of a long queue only the part
+        around the current song is saved (the whole queue is still kept locally).
+        """
+        play_queue = self.app_config.state.play_queue
+        current_index = self.app_config.state.current_song_index
+        window = play_queue_window(
+            current_index, len(play_queue), SERVER_QUEUE_SIZE, SERVER_QUEUE_LEAD
+        )
+        return play_queue[window.start : window.stop], current_index - window.start

@@ -7,6 +7,60 @@ from ..adapters import AlbumSearchQuery, SongQuery
 from ..adapters.api_objects import Genre, Song
 from ..util import this_decade
 
+# A play queue can hold a whole library (the Songs tab queues everything it lists).
+# The queue itself is only a tuple of song IDs, which is cheap at any length. What is
+# not cheap is whatever handles the queue song by song: the queue popover (song details
+# and a cover per row), the MPRIS track list (sent over DBus in full whenever it
+# changes) and saving the queue to the server (every ID goes into the request). Those
+# work on a window of the queue around the current song instead, see
+# play_queue_window.
+#
+# The queue popover: at most this many rows, of which up to QUEUE_VIEW_LEAD are before
+# the current song. The window moves in steps of QUEUE_VIEW_STEP songs, so that the
+# list isn't rebuilt on every song change.
+QUEUE_VIEW_SIZE = 250
+QUEUE_VIEW_LEAD = 50
+QUEUE_VIEW_STEP = 100
+# What is saved to the server (and so what another device can resume).
+SERVER_QUEUE_SIZE = 1000
+SERVER_QUEUE_LEAD = 50
+
+
+def play_queue_window(
+    current_index: int, length: int, size: int, lead: int, step: int = 1
+) -> range:
+    """
+    The part of a play queue of ``length`` songs to handle song by song: at most
+    ``size`` songs around ``current_index``, of which up to ``lead`` come before it.
+    With ``step``, the window only moves once the current song has advanced that far.
+
+    A queue which fits is covered whole, so short queues behave as they always did:
+
+    >>> play_queue_window(40, 128, size=250, lead=50, step=100)
+    range(0, 128)
+    >>> play_queue_window(-1, 0, size=250, lead=50, step=100)
+    range(0, 0)
+
+    A long one:
+
+    >>> play_queue_window(0, 20000, size=250, lead=50, step=100)
+    range(0, 250)
+    >>> play_queue_window(199, 20000, size=250, lead=50, step=100)
+    range(50, 300)
+    >>> play_queue_window(200, 20000, size=250, lead=50, step=100)
+    range(150, 400)
+    >>> play_queue_window(19999, 20000, size=250, lead=50, step=100)
+    range(19750, 20000)
+    >>> play_queue_window(5000, 20000, size=1000, lead=50)
+    range(4950, 5950)
+    """
+    if length <= size:
+        return range(0, length)
+    current_index = min(max(current_index, 0), length - 1)
+    start = (current_index // step) * step - lead
+    start = min(max(start, 0), length - size)
+    return range(start, start + size)
+
 
 class RepeatType(Enum):
     NO_REPEAT = 0

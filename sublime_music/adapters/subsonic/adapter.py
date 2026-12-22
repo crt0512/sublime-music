@@ -9,6 +9,7 @@ import pickle
 import random
 import string
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -45,7 +46,8 @@ from .. import (
     UIInfo,
     api_objects as API,
 )
-from .api_objects import Directory, Response, Song as SubsonicSong
+from ...child_process import exit_when_parent_dies
+from .api_objects import ArtistAndArtistInfo, Directory, Response, Song as SubsonicSong
 
 try:
     import gi
@@ -327,6 +329,7 @@ class SubsonicAdapter(Adapter):
         # loop this process doesn't run, so terminate() would never stop it and the app
         # would hang at exit joining it.
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        exit_when_parent_dies()
         i = 0
         while (
             i < n
@@ -389,6 +392,10 @@ class SubsonicAdapter(Adapter):
         if v := self._version.value:  # type: ignore
             return semver.VersionInfo.parse(v.decode()) >= version
         return False
+
+    @property
+    def can_get_artist_info(self) -> bool:
+        return self.version_at_least("1.11.0")
 
     @property
     def can_get_genres(self) -> bool:
@@ -741,14 +748,16 @@ class SubsonicAdapter(Adapter):
         return []
 
     def get_artist(self, artist_id: str) -> API.Artist:
+        # Without getArtistInfo2: see get_artist_info.
         artist = self._get_json(self._make_url("getArtist"), id=artist_id).artist
         assert artist, f"Error getting artist {artist_id}"
-        if self.version_at_least("1.11.0"):
-            try:
-                artist_info = self._get_json(self._make_url("getArtistInfo2"), id=artist_id)
-                artist.augment_with_artist_info(artist_info.artist_info)
-            except Exception:
-                pass
+        return artist
+
+    def get_artist_info(self, artist_id: str) -> API.Artist:
+        # The server asks Last.fm for this, which takes it up to several seconds.
+        response = self._get_json(self._make_url("getArtistInfo2"), id=artist_id)
+        artist = ArtistAndArtistInfo(name="", id=artist_id)
+        artist.augment_with_artist_info(response.artist_info)
         return artist
 
     def get_ignored_articles(self) -> Set[str]:
@@ -886,12 +895,14 @@ class SubsonicAdapter(Adapter):
 
     # Song Library
     # ==================================================================================
-    _SONG_LIST_PAGE_SIZE = 1000
 
     def get_all_songs(
-        self, on_progress: Callable[[int, Optional[int]], None] = lambda done, total: None
+        self,
+        on_progress: Callable[[int, Optional[int]], None] = lambda done, total: None,
+        page_size: int = 1000,
+        parallel_requests: int = 1,
     ) -> Sequence[API.Song]:
-        songs = self._list_all_songs(on_progress)
+        songs = self._list_all_songs(on_progress, max(1, page_size), max(1, parallel_requests))
         if songs is None:
             logging.info("This server does not list all songs; walking the albums instead.")
             songs = self._walk_all_albums(on_progress)
@@ -912,11 +923,18 @@ class SubsonicAdapter(Adapter):
         return [SubsonicSong.fast_from_dict(child) for child in result.get("song") or []]
 
     def _list_all_songs(
-        self, on_progress: Callable[[int, Optional[int]], None]
+        self,
+        on_progress: Callable[[int, Optional[int]], None],
+        page_size: int,
+        parallel_requests: int,
     ) -> Optional[List[API.Song]]:
         """
         Lists the whole library through ``search3`` with an empty query, which gonic and
         Navidrome support. Returns ``None`` if this server does not.
+
+        The pages are requested ``parallel_requests`` at a time. How many there are
+        isn't known beforehand, so they go out in rounds of that many until a page comes
+        back short; at most one round asks past the end (and gets empty pages).
         """
         try:
             if not self._search_songs("", count=1, offset=0):
@@ -924,15 +942,25 @@ class SubsonicAdapter(Adapter):
         except ServerError:
             return None
 
-        songs: List[API.Song] = []
+        pages: Dict[int, List[API.Song]] = {}
+        done = 0
         offset = 0
-        while True:
-            page = self._search_songs("", count=self._SONG_LIST_PAGE_SIZE, offset=offset)
-            songs.extend(page)
-            on_progress(len(songs), None)
-            if len(page) < self._SONG_LIST_PAGE_SIZE:
-                return songs
-            offset += self._SONG_LIST_PAGE_SIZE
+        at_end = False
+        with ThreadPoolExecutor(parallel_requests, "song-list") as executor:
+            while not at_end:
+                requests = {}
+                for _ in range(parallel_requests):
+                    requests[executor.submit(self._search_songs, "", page_size, offset)] = offset
+                    offset += page_size
+                for request in as_completed(requests):
+                    page = request.result()
+                    pages[requests[request]] = page
+                    at_end = at_end or len(page) < page_size
+                    if page:
+                        done += len(page)
+                        on_progress(done, None)
+
+        return [song for page_offset in sorted(pages) for song in pages[page_offset]]
 
     def _walk_all_albums(
         self, on_progress: Callable[[int, Optional[int]], None]

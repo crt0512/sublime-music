@@ -1,16 +1,22 @@
+import logging
 import math
 from functools import lru_cache, partial
 from random import randint
-from typing import Any, Dict, List, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 from thefuzz import fuzz
 
-from ..adapters import AdapterManager, api_objects as API
+from ..adapters import AdapterManager, Result, api_objects as API
 from ..adapters.api_objects import sort_playlists
 from ..config import AppConfiguration
 from ..ui import util
 from ..ui.common import IconButton, LoadError, SongListColumn, SpinnerImage
+from ..ui.common.mosaic import MOSAIC_SONGS_CONSIDERED, make_mosaic, mosaic_cover_ids
+
+STARRED_ICON = {True: "starred-symbolic", False: "non-starred-symbolic"}
+# Columns of the playlist's song store (the song ID is the last one).
+STAR_ICON_COLUMN, RATING_COLUMN = 6, 7
 
 
 class EditPlaylistDialog(Gtk.Dialog):
@@ -359,6 +365,12 @@ class PlaylistDetailPanel(Gtk.Overlay):
 
     def __init__(self):
         Gtk.Overlay.__init__(self, name="playlist-view-overlay")
+        # The cover mosaic of the playlist shown last, see _update_artwork: what it was
+        # made for, the covers in it, and its file once it is made.
+        self._mosaic: Optional[Tuple[Any, List[str], Optional[str]]] = None
+        self._mosaic_in_the_making: Any = None
+        # Star changes that the server hasn't confirmed yet: song ID -> starred.
+        self._pending_song_stars: Dict[str, bool] = {}
         self.playlist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 
         playlist_info_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -461,6 +473,8 @@ class PlaylistDetailPanel(Gtk.Overlay):
             str,  # album
             str,  # artist
             str,  # duration
+            str,  # star icon
+            str,  # rating
             str,  # song ID
         )
 
@@ -495,9 +509,20 @@ class PlaylistDetailPanel(Gtk.Overlay):
         column.set_resizable(True)
         self.playlist_songs.append_column(column)
 
+        # Starred: click to toggle. Shown (like the rating) if the server supports it,
+        # see update_playlist_view.
+        star_renderer = Gtk.CellRendererPixbuf()
+        star_renderer.set_fixed_size(30, 35)
+        self.star_column = Gtk.TreeViewColumn("", star_renderer, icon_name=STAR_ICON_COLUMN)
+        self.star_column.set_visible(False)
+        self.playlist_songs.append_column(self.star_column)
+
         self.playlist_songs.append_column(SongListColumn("TITLE", 2, bold=True))
         self.playlist_songs.append_column(SongListColumn("ALBUM", 3))
         self.playlist_songs.append_column(SongListColumn("ARTIST", 4))
+        self.rating_column = SongListColumn("RATING", RATING_COLUMN, align=0.5, width=90)
+        self.rating_column.set_visible(False)
+        self.playlist_songs.append_column(self.rating_column)
         self.playlist_songs.append_column(SongListColumn("DURATION", 5, align=1, width=40))
 
         util.make_reorderable(self.playlist_songs)
@@ -607,9 +632,6 @@ class PlaylistDetailPanel(Gtk.Overlay):
             self.playlist_comment.hide()
             self.playlist_stats.hide()
 
-        # Update the artwork.
-        self.update_playlist_artwork(playlist.cover_art, order_token=order_token)
-
         for c in self.error_container.get_children():
             self.error_container.remove(c)
         if is_partial:
@@ -650,6 +672,9 @@ class PlaylistDetailPanel(Gtk.Overlay):
             song_ids.append(c.id)
             songs.append(c)
 
+        # Update the artwork.
+        self._update_artwork(playlist, songs, order_token)
+
         new_songs_store = []
         can_play_any_song = False
         cached_status_icons = ("folder-download-symbolic", "view-pin-symbolic")
@@ -674,19 +699,33 @@ class PlaylistDetailPanel(Gtk.Overlay):
                         album.name if (album := song.album) else None,
                         artist.name if (artist := song.artist) else None,
                         util.format_song_duration(song.duration),
+                        self._star_icon(song),
+                        util.format_rating(song.user_rating),
                         song.id,
                     ]
                 )
         else:
-            # Just update the clickable state and download state.
-            for status_icon, song_model in zip(
-                util.get_cached_status_icons(song_ids), self.playlist_song_store
+            # Just update the clickable state, the download state, and the star and
+            # rating (which can change without the list of songs changing).
+            for status_icon, song_model, song in zip(
+                util.get_cached_status_icons(song_ids), self.playlist_song_store, songs
             ):
                 playable = not self.offline_mode or status_icon in cached_status_icons
                 can_play_any_song |= playable
-                new_songs_store.append([playable, status_icon, *song_model[2:]])
+                new_songs_store.append(
+                    [
+                        playable,
+                        status_icon,
+                        *song_model[2:STAR_ICON_COLUMN],
+                        self._star_icon(song),
+                        util.format_rating(song.user_rating),
+                        song.id,
+                    ]
+                )
 
         util.diff_song_store(self.playlist_song_store, new_songs_store)
+        self.star_column.set_visible(AdapterManager.can_set_song_starred())
+        self.rating_column.set_visible(AdapterManager.can_get_song_rating())
 
         self.play_all_button.set_sensitive(can_play_any_song)
         self.shuffle_all_button.set_sensitive(can_play_any_song)
@@ -711,14 +750,85 @@ class PlaylistDetailPanel(Gtk.Overlay):
     ):
         if self.update_playlist_view_order_token != order_token:
             return
+        self._show_artwork(cover_art_filename)
 
-        self.playlist_artwork.set_from_file(cover_art_filename)
+    def _show_artwork(self, filename: Optional[str]):
+        self.playlist_artwork.set_from_file(filename)
         self.playlist_artwork.set_loading(False)
 
         if self.playlist_details_expanded:
             self.playlist_artwork.set_image_size(200)
         else:
             self.playlist_artwork.set_image_size(70)
+
+    def _update_artwork(
+        self, playlist: API.Playlist, songs: List[Any], order_token: Optional[int]
+    ):
+        """
+        Shows the playlist's picture: the server's if it has one, otherwise a mosaic of
+        the covers of its first songs (or the one cover, if they all share it).
+        """
+        if playlist.cover_art:
+            self._mosaic = None
+            self.update_playlist_artwork(playlist.cover_art, order_token=order_token)
+            return
+
+        # Which covers those are only changes with the songs: don't read them again on
+        # every update of the window.
+        songs_key = (playlist.id, tuple(s.id for s in songs[:MOSAIC_SONGS_CONSIDERED]))
+        if self._mosaic and self._mosaic[0] == songs_key:
+            cover_ids, filename = self._mosaic[1], self._mosaic[2]
+        else:
+            cover_ids, filename = mosaic_cover_ids(songs), None
+            self._mosaic = (songs_key, cover_ids, None)
+
+        if len(cover_ids) < 2 or filename == "":  # "": a mosaic couldn't be made
+            self.update_playlist_artwork(
+                cover_ids[0] if cover_ids else None, order_token=order_token
+            )
+            return
+        if filename:
+            self._show_artwork(filename)  # made before; just the size may differ
+            return
+        if self._mosaic_in_the_making == songs_key:
+            return
+        self._mosaic_in_the_making = songs_key
+
+        def show(filename: str) -> bool:
+            if self._mosaic_in_the_making == songs_key:
+                self._mosaic_in_the_making = None
+            if not self._mosaic or self._mosaic[0] != songs_key:
+                return False  # another playlist is shown by now
+            self._mosaic = (songs_key, cover_ids, filename)
+            if filename:
+                self._show_artwork(filename)
+            else:  # the covers could not be had: the first one, or the placeholder
+                self.update_playlist_artwork(
+                    cover_ids[0], order_token=self.update_playlist_view_order_token
+                )
+            return False
+
+        def make():
+            # Off the GTK thread: this waits for covers which have to be downloaded.
+            filename = ""
+            try:
+                covers = [
+                    AdapterManager.get_cover_art_uri(cover_id, "file").result()
+                    for cover_id in cover_ids
+                ]
+                # A cover which the server doesn't have comes back as the placeholder.
+                covers = [c for c in dict.fromkeys(covers) if c and c != placeholder]
+                filename = make_mosaic(covers) or ""
+            except Exception:
+                logging.exception("Could not make the playlist's cover mosaic")
+            GLib.idle_add(show, filename)
+
+        placeholder = AdapterManager.get_cover_art_uri(None, "file").result()
+        self.playlist_artwork.set_loading(True)
+        try:
+            AdapterManager.executor.submit(make)
+        except RuntimeError:
+            pass  # the app is shutting down
 
     # Event Handlers
     # =========================================================================
@@ -828,7 +938,50 @@ class PlaylistDetailPanel(Gtk.Overlay):
             {"active_playlist_id": self.playlist_id},
         )
 
+    def _star_icon(self, song: API.Song) -> str:
+        # A click which the server hasn't confirmed yet wins over the loaded data, so
+        # that a refresh in the meantime doesn't flip the star back.
+        starred = self._pending_song_stars.get(song.id, song.starred is not None)
+        return STARRED_ICON[starred]
+
+    def toggle_song_starred(self, index: int):
+        if self.offline_mode or not AdapterManager.can_set_song_starred():
+            return
+        row = self.playlist_song_store[index]
+        song_id = row[-1]
+        starred = row[STAR_ICON_COLUMN] != STARRED_ICON[True]
+        self._pending_song_stars[song_id] = starred
+        self._set_song_star_icon(song_id, starred)
+
+        def on_done(result: Result):
+            failed = result.exception() is not None
+            GLib.idle_add(self._song_star_done, song_id, starred, failed)
+
+        AdapterManager.set_song_starred(song_id, starred).add_done_callback(on_done)
+
+    def _song_star_done(self, song_id: str, starred: bool, failed: bool):
+        # Only if no newer click on this song is still waiting for the server.
+        if self._pending_song_stars.get(song_id) == starred:
+            del self._pending_song_stars[song_id]
+            if failed:
+                self._set_song_star_icon(song_id, not starred)
+
+    def _set_song_star_icon(self, song_id: str, starred: bool):
+        # Changing a cell is not a reorder (see on_playlist_model_row_move), and a
+        # song can be in a playlist more than once.
+        for row in self.playlist_song_store:
+            if row[-1] == song_id:
+                row[STAR_ICON_COLUMN] = STARRED_ICON[starred]
+
     def on_song_button_press(self, tree: Gtk.TreeView, event: Gdk.EventButton) -> bool:
+        if event.button == 1 and self.star_column.get_visible():
+            clicked = tree.get_path_at_pos(event.x, event.y)
+            if clicked and clicked[1] is self.star_column:
+                # Don't select, play or drag the row (a double click is two presses).
+                if event.type == Gdk.EventType.BUTTON_PRESS:
+                    self.toggle_song_starred(clicked[0].get_indices()[0])
+                return True
+
         if event.button == 3:  # Right click
             clicked_path = tree.get_path_at_pos(event.x, event.y)
             if not clicked_path:

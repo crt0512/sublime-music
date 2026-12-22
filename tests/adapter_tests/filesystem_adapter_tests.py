@@ -3,7 +3,7 @@ import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Generator, Iterable, List, Tuple, cast
+from typing import Any, Dict, Generator, Iterable, List, Set, Tuple, cast
 
 import pytest
 from peewee import SelectQuery
@@ -1592,3 +1592,139 @@ def test_cached_album_songs_without_track_numbers(cache_adapter: FilesystemAdapt
 
     album = cache_adapter.get_album("a1")
     assert [s.title for s in album.songs or []] == ["Untagged", "One", "Three"]
+
+
+def _album_ids() -> Set[str]:
+    return {album.id for album in models.Album.select()}
+
+
+def test_library_sync_removes_albums_which_no_song_belongs_to(cache_adapter: FilesystemAdapter):
+    # As after a server rescan which gave an album a new ID: the old one is still
+    # cached with its artist and in an album list, but nothing belongs to it any more.
+    stale = SubsonicAPI.Album("Album 0", "al-stale", artist_id="ar-0", _artist="Artist 0")
+    cache_adapter.ingest_new_data(KEYS.ALBUMS, "query", [stale])
+    cache_adapter.ingest_new_data(KEYS.SONGS, None, _library_songs(20))
+    assert _album_ids() == {f"al-{i}" for i in range(7)}
+    assert "al-stale" not in {a.id for a in models.Artist.get_by_id("ar-0").albums}
+    listed = models.AlbumQueryResult.get(models.AlbumQueryResult.query_hash == "query")
+    assert list(listed.albums) == []
+
+
+def test_library_sync_keeps_albums_if_songs_do_not_say_which_album_they_are_on(
+    cache_adapter: FilesystemAdapter,
+):
+    lone = SubsonicAPI.Album("Lone", "al-lone", artist_id="ar-0", _artist="Artist 0")
+    cache_adapter.ingest_new_data(KEYS.ALBUMS, "query", [lone])
+    songs = _library_songs(5)
+    songs[2] = SubsonicAPI.Song("tr-x", title="No album")
+    cache_adapter.ingest_new_data(KEYS.SONGS, None, songs)
+    assert "al-lone" in _album_ids()
+
+
+def test_artist_details_remove_albums_the_server_no_longer_lists(
+    cache_adapter: FilesystemAdapter,
+):
+    cache_adapter.ingest_new_data(KEYS.SONGS, None, _library_songs(20))
+
+    def artist(*album_ids: str) -> SubsonicAPI.ArtistAndArtistInfo:
+        albums = [
+            SubsonicAPI.Album(id_, id_, artist_id="ar-0", _artist="Artist 0") for id_ in album_ids
+        ]
+        return SubsonicAPI.ArtistAndArtistInfo(id="ar-0", name="Artist 0", albums=albums)
+
+    cache_adapter.ingest_new_data(KEYS.ARTIST, "ar-0", artist("al-0", "al-old", "al-older"))
+    assert {"al-old", "al-older"} <= _album_ids()
+
+    cache_adapter.ingest_new_data(KEYS.ARTIST, "ar-0", artist("al-0", "al-new"))
+    ids = _album_ids()
+    assert "al-new" in ids and not {"al-old", "al-older"} & ids
+    # Albums which cached songs belong to stay, listed or not.
+    assert {f"al-{i}" for i in range(7)} <= ids
+
+
+def _info(artist_id: str, **fields: Any) -> SubsonicAPI.ArtistAndArtistInfo:
+    return SubsonicAPI.ArtistAndArtistInfo(id=artist_id, name="", **fields)
+
+
+def test_artist_info_is_cached_apart_from_the_artist(cache_adapter: FilesystemAdapter):
+    artist = SubsonicAPI.ArtistAndArtistInfo(id="ar-0", name="Artist 0", cover_art="cover")
+    other = SubsonicAPI.ArtistAndArtistInfo(id="ar-1", name="Artist 1")
+    cache_adapter.ingest_new_data(KEYS.ARTISTS, None, [artist, other])
+    cache_adapter.ingest_new_data(KEYS.ARTIST, "ar-0", artist)
+
+    # The artist is there, their info is not.
+    assert cache_adapter.get_artist("ar-0").artist_image_url == "cover"
+    with pytest.raises(CacheMissError):
+        cache_adapter.get_artist_info("ar-0")
+
+    cache_adapter.ingest_new_data(
+        KEYS.ARTIST_INFO,
+        "ar-0",
+        _info("ar-0", biography="Bio", similar_artists=[other], artist_image_url="picture"),
+    )
+    info = cache_adapter.get_artist_info("ar-0")
+    assert (info.name, info.biography, info.artist_image_url) == ("Artist 0", "Bio", "picture")
+    assert [a.id for a in info.similar_artists] == ["ar-1"]
+
+    # Refreshing the artist (who comes without info) keeps the info and its picture.
+    cache_adapter.invalidate_data(KEYS.ARTIST, "ar-0")
+    cache_adapter.ingest_new_data(KEYS.ARTIST, "ar-0", artist)
+    refreshed = cache_adapter.get_artist("ar-0")
+    assert (refreshed.biography, refreshed.artist_image_url) == ("Bio", "picture")
+    assert cache_adapter.get_artist_info("ar-0").biography == "Bio"
+
+    # Refreshed info replaces the old, also where the new has nothing.
+    cache_adapter.ingest_new_data(KEYS.ARTIST_INFO, "ar-0", _info("ar-0"))
+    info = cache_adapter.get_artist_info("ar-0")
+    assert info.biography is None and list(info.similar_artists) == []
+    assert info.artist_image_url == "picture"
+
+
+def test_artist_info_for_an_unknown_artist_is_asked_for_again(cache_adapter: FilesystemAdapter):
+    cache_adapter.ingest_new_data(KEYS.ARTIST_INFO, "ar-9", _info("ar-9", biography="Bio"))
+    with pytest.raises(CacheMissError):
+        cache_adapter.get_artist_info("ar-9")
+
+
+def test_artist_library_makes_every_artist_complete(cache_adapter: FilesystemAdapter):
+    cache_adapter.ingest_new_data(KEYS.SONGS, None, _library_songs(20))
+
+    def album(id_: str, artist: int, song_count: int = 3) -> SubsonicAPI.Album:
+        return SubsonicAPI.Album(
+            id_, id_, artist_id=f"ar-{artist}", _artist=f"Artist {artist}", song_count=song_count
+        )
+
+    def artist(number: int, *albums: SubsonicAPI.Album) -> SubsonicAPI.ArtistAndArtistInfo:
+        return SubsonicAPI.ArtistAndArtistInfo(
+            id=f"ar-{number}", name=f"Artist {number}", albums=list(albums)
+        )
+
+    # What is cached of artist 0: two albums which are gone from the server, and two
+    # albums with their songs, one of which will have changed.
+    old = artist(0, album("al-gone", 0), album("al-same", 0), album("al-changed", 0))
+    cache_adapter.ingest_new_data(KEYS.ARTIST, "ar-0", old)
+    for id_ in ("al-same", "al-changed"):
+        cache_adapter.ingest_new_data(KEYS.ALBUM, id_, album(id_, 0))
+    with pytest.raises(CacheMissError):
+        cache_adapter.get_artist("ar-1")
+
+    cache_adapter.ingest_new_data(
+        KEYS.ARTIST_LIBRARY,
+        None,
+        [
+            artist(0, album("al-same", 0), album("al-changed", 0, song_count=4)),
+            artist(1, album("al-new", 1)),
+        ],
+    )
+
+    # Both artists are served from the cache now, with exactly the listed albums
+    # (plus those which cached songs belong to).
+    assert {a.id for a in cache_adapter.get_artist("ar-1").albums} >= {"al-new"}
+    albums = {a.id for a in cache_adapter.get_artist("ar-0").albums}
+    assert {"al-same", "al-changed"} <= albums and "al-gone" not in albums
+    assert {a.id for a in cache_adapter.get_artists()} == {"ar-0", "ar-1"}
+
+    # Song lists which are cached stay valid, unless the album changed.
+    assert cache_adapter.get_album("al-same").id == "al-same"
+    with pytest.raises(CacheMissError):
+        cache_adapter.get_album("al-changed")

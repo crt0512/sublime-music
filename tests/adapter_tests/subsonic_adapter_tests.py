@@ -2,8 +2,11 @@ import hashlib
 import json
 import logging
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import sleep
+from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple
 
 import pytest
@@ -424,11 +427,19 @@ def test_get_artist(adapter: SubsonicAdapter):
         assert artist.albums and len(artist.albums) == 1
         assert ("3", "Kane Brown") == (artist.albums[0].id, artist.albums[0].name)
         assert artist.artist_image_url == "ar-3"
-        assert artist.biography and len(artist.biography) > 0
         assert artist.name == "Kane Brown"
-        assert artist.similar_artists
-        assert len(artist.similar_artists) == 20
-        assert (first_similar := artist.similar_artists[0])
+        # The info is a request of its own (the next response in the file), which
+        # getting the artist doesn't wait for.
+        assert artist.biography is None
+        assert not artist.similar_artists
+
+        info = adapter.get_artist_info("3")
+        assert info.id == "3"
+        assert info.biography and len(info.biography) > 0
+        assert info.artist_image_url is None  # no picture: the artist's cover stays
+        assert info.similar_artists
+        assert len(info.similar_artists) == 20
+        assert (first_similar := info.similar_artists[0])
         assert first_similar
         assert first_similar.name == "Luke Combs"
         assert first_similar.artist_image_url == "ar-158"
@@ -443,11 +454,12 @@ def test_get_artist_with_good_image_url(adapter: SubsonicAdapter):
         artist = adapter.get_artist("3")
         assert artist.album_count == 1
         assert artist.albums and len(artist.albums) == 1
-        assert artist.biography and len(artist.biography) > 0
         assert artist.name == "Kane Brown"
         assert ("3", "Kane Brown") == (artist.albums[0].id, artist.albums[0].name)
+        info = adapter.get_artist_info("3")
+        assert info.biography and len(info.biography) > 0
         assert (
-            artist.artist_image_url
+            info.artist_image_url
             == "http://entertainermag.com/wp-content/uploads/2017/04/Kane-Brown-Web-Optimized.jpg"  # noqa: E501
         )
 
@@ -589,7 +601,6 @@ def _search_response(*ids: str) -> str:
 
 
 def test_get_all_songs_lists_the_whole_library(adapter: SubsonicAdapter):
-    adapter._SONG_LIST_PAGE_SIZE = 2
     adapter._set_mock_data(
         iter(
             [
@@ -601,9 +612,35 @@ def test_get_all_songs_lists_the_whole_library(adapter: SubsonicAdapter):
         )
     )
     progress = []
-    songs = adapter.get_all_songs(lambda done, total: progress.append((done, total)))
+    songs = adapter.get_all_songs(lambda done, total: progress.append((done, total)), page_size=2)
     assert [s.id for s in songs] == ["tr-1", "tr-2", "tr-3", "tr-4", "tr-5"]
     assert progress == [(2, None), (4, None), (5, None)]
+
+
+def test_get_all_songs_in_parallel_keeps_the_order_and_stops_after_the_end(
+    adapter: SubsonicAdapter, monkeypatch: pytest.MonkeyPatch
+):
+    library = [f"tr-{i}" for i in range(11)]
+    requested = []
+    lock = threading.Lock()
+
+    def search_songs(query: str, count: int, offset: int) -> List[SimpleNamespace]:
+        with lock:
+            requested.append((count, offset))
+        # Later pages answer first, as they may with requests in parallel.
+        sleep(0.02 * max(0, 3 - offset // 2))
+        return [SimpleNamespace(id=id_) for id_ in library[offset : offset + count]]
+
+    monkeypatch.setattr(adapter, "_search_songs", search_songs)
+    progress = []
+    songs = adapter.get_all_songs(
+        lambda done, total: progress.append(done), page_size=2, parallel_requests=4
+    )
+
+    assert [s.id for s in songs] == library
+    assert progress[-1] == 11 and progress == sorted(progress)
+    # The probe, then two rounds of four pages: the second round finds the end.
+    assert sorted(requested) == [(1, 0)] + [(2, offset) for offset in range(0, 16, 2)]
 
 
 def test_get_all_songs_falls_back_to_walking_albums(adapter: SubsonicAdapter):
